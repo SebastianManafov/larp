@@ -7343,6 +7343,31 @@ struct RelayFetch {
 /// anything a caller of [`Host::settle`] may hold: resetting the landed
 /// lists is left to [`lander`], looking at what queues hold to
 /// [`late_helper`].
+// Keep ordinary landing allocations across batches without pinning a
+// large buffer after an unusually deep queue.
+fn trim_relay_scratch<T>(items: &mut Vec<T>) {
+    const RETAIN_BYTES: usize = 64 * 1024;
+    if items.capacity().saturating_mul(size_of::<T>()) > RETAIN_BYTES {
+        *items = Vec::new();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn relay_scratch_keeps_normal_capacity_and_releases_outliers() {
+    let mut items = Vec::<u64>::with_capacity(8);
+    let allocation = items.as_ptr();
+    for _ in 0..5 {
+        items.extend(0..8);
+        items.clear();
+        trim_relay_scratch(&mut items);
+        assert_eq!(items.as_ptr(), allocation);
+    }
+    items.reserve(16 * 1024);
+    trim_relay_scratch(&mut items);
+    assert_eq!(items.capacity(), 0);
+}
+
 fn relay_worker() {
     frame_thread();
     let Some(host) = host() else {
@@ -7358,6 +7383,7 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut items = Vec::new();
     loop {
         let next = {
             let mut line = line();
@@ -7379,19 +7405,23 @@ fn relay_worker() {
                     Err(wait) => break Err(wait),
                 };
                 line.settling = true;
-                let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
+                {
+                    let Line { line: queued, in_hand, .. } = &mut *line;
+                    items.extend(queued.drain(..n));
+                    debug_assert!(in_hand.is_empty());
+                    in_hand.extend(items.iter().filter_map(|l| match l {
                         Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
                         _ => None,
-                    })
-                    .collect();
-                break Ok(items);
+                    }));
+                }
+                break Ok(());
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(()) => {
+                host.relay_land(&mut items, &mut fetch);
+                trim_relay_scratch(&mut items);
+            }
             Err(RelayBlocked::DeviceRemoved) => {
                 // The line lock is out of scope before diagnostics inspect the relay.
                 fail(format_args!("the GPU stopped reporting relay fence completion"));
@@ -10039,7 +10069,7 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, items: &mut Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
@@ -10102,7 +10132,7 @@ impl Host {
         // In the order given: what tells the title the card is done.
         let mut last = 0;
         let mut landed = Vec::new();
-        for item in items {
+        for item in items.drain(..) {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
@@ -10146,6 +10176,7 @@ impl Host {
                 LAND_STATS[0].fetch_max(waiting as u64, Ordering::Relaxed);
             }
             in_hand.clear();
+            trim_relay_scratch(in_hand);
             // What is still in the air, from the flights that are.
             written.clear();
             by_copy.clear();
