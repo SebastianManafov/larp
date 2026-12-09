@@ -289,6 +289,20 @@ mod tests {
     }
 
     #[test]
+    fn failed_publication_cleans_temporary_output_and_allows_retry() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let converter = TestConverter(|input: &[u8]| Ok(input.to_vec()));
+        let path = cache.path_for(&CacheKey::new(&converter, b"recover"));
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(cache.get_or_convert(&converter, b"recover").is_err());
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(cache.get_or_convert(&converter, b"recover").unwrap(), path);
+        assert_eq!(std::fs::read(&path).unwrap(), b"recover");
+    }
+
+    #[test]
     fn segmented_and_contiguous_inputs_share_the_cache_key_and_output() {
         let dir = TestDir::new();
         let calls = AtomicUsize::new(0);
