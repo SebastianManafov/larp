@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+const RUNTIME_ONLY: [&str; 16] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -63,6 +63,7 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LARP_CARD_TIMES",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
+    "LARP_INPUT_SCRIPT",
     "LARP_WARM_MANIFEST",
 ];
 /// Nor do those with these prefixes.
@@ -639,6 +640,22 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
+    }
+
+    #[test]
+    fn changing_input_script_reuses_the_manifest_but_changing_shaders_does_not() {
+        let identity = |script: &str, replacements: &str| {
+            let mut p = parts();
+            p.env = blob_env([
+                (OsString::from("LARP_INPUT_SCRIPT"), OsString::from(script)),
+                (OsString::from("LARP_SHADER_REPLACE"), OsString::from(replacements)),
+            ].into_iter());
+            p.identity()
+        };
+        let bytes = encode(&identity("first.txt", "shader-replace"), vec![(name(1), name(2))]);
+        let entries = decode(&bytes, &identity("second.txt", "shader-replace")).unwrap();
+        assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        assert!(decode(&bytes, &identity("second.txt", "other-shaders")).is_none());
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a
