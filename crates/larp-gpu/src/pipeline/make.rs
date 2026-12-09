@@ -2160,7 +2160,7 @@ fn workers() -> bool {
             }
             WORKERS.fetch_add(1, Ordering::Relaxed);
             let spawned = builder.spawn(move || {
-                    register_worker(i);
+                    let _registration = register_worker(i);
                     let cpu_policy = pipeline_cpu_policy();
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
@@ -2315,13 +2315,29 @@ fn set_own_thread_priority(normal: bool) -> bool {
     unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
 }
 
+/// Owns the duplicate while a worker can take jobs. A waiter holds the
+/// same lock from validation of the maker through its Windows API calls.
+struct WorkerRegistration(usize);
+
+impl Drop for WorkerRegistration {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        let _held = PRIORITY_LOCKS[self.0].lock().unwrap_or_else(|e| e.into_inner());
+        let handle = WORKER_HANDLES[self.0].swap(0, Ordering::AcqRel);
+        if handle != 0 {
+            // SAFETY: this registration owns the duplicate and excludes all borrowers.
+            unsafe { CloseHandle(handle as HANDLE) };
+        }
+    }
+}
+
 /// Keeps worker `i`'s thread handle for [`boost_maker`] (on the worker's own thread).
-fn register_worker(i: usize) {
+fn register_worker(i: usize) -> Option<WorkerRegistration> {
     use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
     };
-    let Some(slot) = WORKER_HANDLES.get(i) else { return };
+    let slot = WORKER_HANDLES.get(i)?;
     let mut handle: HANDLE = std::ptr::null_mut();
     // SAFETY: duplicates this thread's pseudo handle into a real one, for
     // this process, with no options.
@@ -2338,8 +2354,10 @@ fn register_worker(i: usize) {
     } != 0;
     if duplicated {
         slot.store(handle as usize, Ordering::Release);
+        Some(WorkerRegistration(i))
     } else {
         tracing::debug!(worker = i, "host pipeline workers: no handle to raise one by, waits on it are not boosted");
+        None
     }
 }
 
@@ -2453,7 +2471,7 @@ fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: i
 fn boost_maker(p: &Pending) {
     let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
         let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
-        // SAFETY: a handle of ours with the right to set the priority, never closed.
+        // SAFETY: boost_maker_in holds the lock that protects this duplicate from close.
         handle != 0
             && unsafe {
                 use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
@@ -3051,6 +3069,17 @@ mod tests {
         });
         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
+    }
+
+    #[test]
+    fn retiring_a_worker_clears_its_published_handle() {
+        // Pipeline worker limits stop at 32; use a slot outside that range.
+        let index = BOOSTABLE - 1;
+        assert_eq!(WORKER_HANDLES[index].load(Ordering::Acquire), 0);
+        let registration = register_worker(index).expect("duplicate current thread");
+        assert_ne!(WORKER_HANDLES[index].load(Ordering::Acquire), 0);
+        drop(registration);
+        assert_eq!(WORKER_HANDLES[index].load(Ordering::Acquire), 0);
     }
 
     #[test]
