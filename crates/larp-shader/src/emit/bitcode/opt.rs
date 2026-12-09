@@ -1179,9 +1179,9 @@ impl Module {
                     }
                 }
             }
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
-            for i in body {
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            // Keep the original buffer and visit instructions in the same order.
+            body.retain(|&i| {
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
                     if !has_bits {
@@ -1197,14 +1197,14 @@ impl Module {
                 {
                     repl[i as usize] = Some(if holds { yes } else { no });
                     changed = true;
-                    continue;
+                    return false;
                 }
                 if passes & FOLD != 0
                     && let Some(v) = self.simplify(i, &mut changed)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
-                    continue;
+                    return false;
                 }
                 let class = self.class(effects, i);
                 let unchanging = match class {
@@ -1219,7 +1219,7 @@ impl Module {
                         Lookup::Hit(first) => {
                             repl[i as usize] = Some(first);
                             changed = true;
-                            continue;
+                            return false;
                         }
                         Lookup::Inserted(hash) => known_undo.push((hash, i)),
                         Lookup::Unkeyable => {}
@@ -1233,14 +1233,14 @@ impl Module {
                 {
                     repl[i as usize] = Some(first);
                     changed = true;
-                    continue;
+                    return false;
                 }
                 if class == Effect::Writes {
                     read.clear();
                 }
-                kept.push(i);
-            }
-            self.blocks[b].body = kept;
+                true
+            });
+            self.blocks[b].body = body;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
                 let c = resolve(&repl, c);
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
@@ -2635,6 +2635,22 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn merge_reuses_the_instruction_buffer_and_preserves_store_order() {
+        let mut k = kit();
+        let (one, two) = (k.m.i32(1), k.m.i32(2));
+        let folded = k.m.bin(k.b, Bin::Add, one, two);
+        let three = k.m.i32(3);
+        k.m.call(k.b, k.writes, vec![one, folded]);
+        k.m.call(k.b, k.writes, vec![two, folded]);
+        k.m.terminate(k.b, Term::Ret);
+        let buffer = k.m.blocks[k.b].body.as_ptr();
+        let effects = k.m.effects();
+        assert!(k.m.merge(FOLD, &effects));
+        assert_eq!(k.m.blocks[k.b].body.as_ptr(), buffer);
+        assert_eq!(stores(&k.m, k.b), [[one, three], [two, three]]);
     }
 
     #[test]
