@@ -29,3 +29,75 @@ column the duration is the sum of the frame gaps. Exit code and `status`:
 
 Usernames, absolute paths, hostnames, e-mails and IPs are stripped from the report; version fields and
 hashes are kept. Metrics are observations, not gates. Tests: `python -m unittest discover -s tools/measure/tests -v`.
+
+## Paired A/B capture on Windows
+
+Use PowerShell 7.2+, Python 3.10+, and PresentMon 2.x CLI with
+`--v1_metrics`, `--qpc_time` and display tracking. Confirm ETW capture
+permissions with a short local run. NVIDIA telemetry is optional and uses
+`nvidia-smi.exe` on PATH. Select the adapter running Larp with `-GpuIndex`
+when there are multiple NVIDIA GPUs.
+
+Prepare two runnable Larp packages with identical runtime DLLs and assets,
+a steady-world save/settings snapshot, a warm Larp cache snapshot with a
+`pipelines` subdirectory, and a timed gamepad input script. Use immutable
+snapshots outside the output directory. Set `WarmupSeconds` so both arms
+are interactive in the same scene before scoring begins. Script timing
+is relative to process start. Run one short pair first and confirm the
+route and actual environment in the logs.
+
+For an initial 30 FPS experiment, create `common.json` containing
+`{"LARP_FRAME_RATE":"30"}`. As an example, an `experiment.json` containing
+`{"LARP_PIPELINE_BACKGROUND_CPU":"efficient"}` changes the pipeline worker
+placement for the experimental arm. Omit the experiment file to compare
+only the builds. JSON values are strings or null. A null removes the
+common value in that arm. Windows paths may use PowerShell single quotes.
+
+```powershell
+pwsh -NoProfile -File tools/measure/Measure-AB.ps1 `
+  -Baseline 'D:\baseline\bin\larp.exe' -Experimental 'D:\experiment\bin\larp.exe' `
+  -GameExe 'D:\game\game_scarlett_master.exe' -PresentMon 'D:\tools\PresentMon.exe' `
+  -CacheSnapshot 'D:\benchmark\warm-cache' -DataSnapshot 'D:\benchmark\save' `
+  -InputScript 'D:\benchmark\route.txt' -OutputDirectory 'D:\benchmark\capture-01' `
+  -CommonEnvironment common.json -ExperimentalEnvironment experiment.json `
+  -Pairs 5 -WarmupSeconds 120 -MeasureSeconds 180 -CooldownSeconds 30
+```
+
+The harness alternates baseline-first and experimental-first pairs. It
+restores the same cache and data snapshots to the same scratch paths before
+each arm and reads one copied script. Snapshot sources are untouched. It
+strips inherited `LARP_*` switches, turns off frame generation, mods and
+`LARP_GPU_TIMING`, and filters PresentMon by PID. The configured capture uses
+a fixed QPC window after launch. A single dominant swap chain is required.
+The harness keeps the CSV, process logs, fresh crash logs, timestamps and
+telemetry per arm. It tries a normal window close and records any forced
+cleanup. The last run's scratch cache and data remain inside the output
+directory.
+
+Identical seed bytes do not guarantee identical cache hits. A warm
+manifest also keys on the executable and cache location, so check both
+arms' cache logs. The harness does not restore NVIDIA's driver cache or
+the OS file cache. Keep driver, display mode, resolution, upscaler,
+power policy and recording load fixed. If the driver or another process
+adds generated frames, disable that feature before using rendered
+FPS as the application-present rate. Keep run settings and raw logs
+private where they contain local paths or other sensitive data.
+
+Use `comparison.md` and `comparison.json` for per-arm capture status,
+rendered/displayed rates and frame-time tails, and medians of within-pair
+deltas. Rendered FPS counts application presents with frame generation off.
+Displayed FPS counts display events attributed to that swap chain; it
+does not count monitor refreshes of an unchanged frame. CPU measures
+process CPU time, and memory is sampled process working set and private
+bytes. GPU metrics describe the whole selected board. Fan speed is the
+percentage reported by the driver. Energy per rendered frame integrates
+board power over the same QPC window as frame counts and is unavailable if
+samples do not cover the whole window. No process or wall-power estimate
+is inferred. Latency and thermals can change if capture or sampling
+overhead is material, so leave all instrumentation settings identical.
+
+Report statuses describe evidence, not a recommendation to ship.
+Limit paired deltas to valid pairs, review dropped presents and compare
+image quality separately. Exit codes: 0 complete pairs, 1 observed crash
+or unexpected nonzero app exit, 2 incomplete evidence. Re-run the portable
+comparison with `python tools/measure/compare_ab.py <output-directory>`.
