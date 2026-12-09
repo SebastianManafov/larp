@@ -134,3 +134,48 @@ tests plus a release microbenchmark. No new runtime settings are required.
 - Both release synthetic shader output digests match Campaign I after phi-key reuse, including the 50 seeded modules and the large-shader sample.
 - An actual Windows-target build attempt stopped at the missing MSVC assembler `ml64.exe`. No native allocator bypass was used. GitHub accepted the branch and workflow pushes. The Actions API showed no branch runs and denied access to repository Actions permissions with HTTP 403. No native CI result or downloadable artifact is available.
 - On the target, first build and run the Windows tests, including the existing PSO scope test. Compare the default native 30 FPS configuration against `d03df01`, then test cold/warm shader cache recovery, resizing and mip readbacks, and finally dense streaming and a long soak. Keep Series X, a fixed output mode, frame generation off and stock driver settings for the primary A/B. Apply only one existing Alder Lake scheduling variable at a time after the default run. No gameplay FPS, power or visual-quality change has been measured.
+
+## Performance-Only Campaign
+
+The comparison baseline is `c7ceb046bd62b7acd0897060952b17e6ef1253f9`. The target remains native Windows x64, Core i9-12900KF and RTX 3090 Ti. The portable and compiled-shader measurements below were collected without the title or target PC.
+
+| Commit | File and entry point | Verified work removed and invariants |
+| --- | --- | --- |
+| `8e6f610` | `crates/larp-shader/src/emit/bitcode/opt.rs`, `Module::simplify` | Lowers unsigned division and remainder by an exact power of two greater than one to logical shift and AND. Fuses chained constant OR or XOR masks. The regression fixture checks high-bit masks, a shift of 31, dead inner-mask elimination, and that division by three stays a division. The rules operate on integer bit patterns and leave signed and floating-point operations alone. |
+| `ab0ba90` | `crates/larp-gpu/src/shadow.rs`, `changed_runs_avx2` | Skips uniform 128-byte spans and identifies dirty-run boundaries from transitions in comparison masks. Keeps the existing output allocation and scalar dispatch fallback. The emitted ranges, offsets, ordering, and resulting copy plan are unchanged. Existing fuzz coverage and the new vector-group/unaligned-tail test passed. |
+| `bbcd321` | `crates/larp-gpu/src/list.rs`, `host_lists_of`, `host_parts`, `detach` | Removes an intermediate vector per nonempty title list in synchronous enumeration, diagnostic enumeration, and detachable index bookkeeping. Detached parts append contiguously, so repeated submissions can expand the same range of indices. Earlier parts stay ahead of the current part, and the final part still owns uploads and state. Native submit/replay coverage remains pending. |
+| `1a802f8` | `shaders/replace/b96880482a17f632.compute.hlsl`, `triangle_indices` | The opt-in variant reuses the first word of the existing packed-header `Load2` for the index-table offset. It requires the same stable packed geometry for the invocation. Both DXC builds reduce static raw-buffer loads from 56 to 55. Runtime memory transactions, visual equivalence and GPU time require native validation. |
+| `f8b59e0` | `crates/larp-hle/src/modules/dstorage.rs`, `Lanes::start` | For a fitting leader among N nonempty lanes, computes one staging charge instead of N+1, counting the previous repeated post-pop calculation. On budget bypass, carries the selected charge out of the scan. The ordering key, bypass limit, admission predicate and staging lifetime stay the same. Native scheduler tests remain pending. |
+| `360b0a5`, `5c9fd9d` | `tools/build/Build-AlderLake.ps1` | Adds a separate native MSVC release build and optional instrument and optimize modes for LLVM PGO. Checks Alder Lake support against the compiler's complete CPU list. Normal Cargo builds retain their existing settings. |
+
+### Synthetic results
+
+The AVX2 comparison used the exact baseline and final routines built with `rustc -O` on an AMD EPYC 9V74 cloud host. Each of seven alternating trials per version scanned the same 65,537-byte unaligned slices 600 times, including construction of the resulting run vector. The harness compared the complete returned ranges first. Sparse inputs changed one byte every 1,031 bytes, the single run was 21,000 bytes, and the alternating input changed every second byte. Results are milliseconds per 600 scans, shown as median [minimum, maximum].
+
+| Input | Baseline | Updated |
+| --- | ---: | ---: |
+| Identical | 0.698 [0.687, 0.979] | 0.690 [0.678, 0.746] |
+| Sparse | 1.174 [1.162, 1.298] | 0.796 [0.779, 0.855] |
+| One long dirty run | 0.761 [0.746, 0.795] | 0.741 [0.717, 0.824] |
+| Alternating | 207.033 [205.260, 232.467] | 33.199 [32.534, 33.352] |
+| Dense | 0.809 [0.793, 0.828] | 0.720 [0.704, 0.730] |
+
+The identical and single-run ranges overlap. The mask-only prototype regressed uniform workloads, and an equal-only group shortcut regressed long dirty spans in preliminary trials. Neither prototype was retained. The final implementation groups both uniform states. Larp's host transfer ranges and byte counts are unchanged.
+
+DXC `cs_6_6`, entry `main`, `-HV 2021 -O3 -Qstrip_reflect -Qstrip_debug` produced 11,988 to 11,956 bytes at a 1,000,000-entry heap and 11,984 to 11,952 bytes at a 2,097,152-entry heap. These are DXIL sizes and static load counts. GPU machine instructions, cache traffic, register pressure and occupancy were unavailable. The integer optimizer tests establish emitted operations for the fixture. They do not measure shader throughput. The removed vector and scheduler computations were counted from the affected code paths. Process-wide allocations and scheduler throughput were not sampled.
+
+Portable Rust validation passed 266 tests with 10 ignored across `larp-core`, `larp-formats`, `larp-game`, `larp-pe`, `larp-pipeline`, `larp-tracy`, and `larp-shader` with shader diagnostics. Two AVX2 tests extracted directly from `shadow.rs` passed in a release-mode Rust test binary on the AVX2 host. PowerShell parsed the build script and Rust reported `alderlake` in the Windows MSVC target CPU list. A native MSVC build, profile collection and D3D12 runtime were unavailable.
+
+### Activation and target validation
+
+Run on x64 Windows with the repository's Rust toolchain, MSVC and the Windows SDK.
+
+```powershell
+pwsh -NoProfile -File tools/build/Build-AlderLake.ps1
+```
+
+The build produces `target/alderlake/release/x86_64-pc-windows-msvc/release/larp.exe`. Use the usual replacement shader assets. Set `LARP_SHADER_REPLACE` explicitly to the absolute path of `target/shader-replace` if the executable is run outside the repository. To try PGO, install `rustup component add llvm-tools-preview`, invoke the script with `-Mode Instrument -ProfileDirectory <empty writable directory>`, set the printed `LLVM_PROFILE_FILE` pattern, and collect profiles with representative gameplay and a normal exit. Invoke the script again with `-Mode Optimize` and the same profile directory, source, toolchain and build options. Compare the resulting executable against both generic and unprofiled Alder Lake releases. Select the corresponding executable to revert.
+
+For the packed geometry experiment, copy the normal `target/shader-replace` tree to a separate absolute directory. Compile `shaders/replace/b96880482a17f632.compute.hlsl` with DXC and the flags above, adding `-DLARP_PACKED_INDEX_HEADER_REUSE=1`. Build with `-DLARP_VIEW_HEAP_SIZE=1000000u` into `b96880482a17f632.compute.dxil` at the overlay root, and with `-DLARP_VIEW_HEAP_SIZE=2097152u` into `heap-2097152/b96880482a17f632.compute.dxil` within the overlay. Keep the companion metadata and other shaders from the normal tree. Set `LARP_SHADER_REPLACE` to the overlay for that run, then restore the normal shader path to revert.
+
+Begin with generic builds of the baseline and this campaign using identical warm snapshots, Series X settings, `LARP_FRAME_RATE=30`, frame generation off and default worker settings. Test the Alder Lake binary, PGO binary and shader overlay in separate comparisons. Use [the existing benchmark harness](tools/measure/ANALYZE.md) with GPU timing disabled for primary captures. Record native rendered FPS, P95/P99/P99.9 frame times, CPU time, board power, energy per rendered frame, and temperature and fan telemetry where available. Validate split and duplicate command-list execution, DirectStorage under staging pressure, geometry during dense streaming, and long-session stability. Measure GPU instruction execution and memory traffic in separate diagnostic runs. No new frame limiter, CPU or GPU clock policy, VRAM policy, or queue protocol is introduced.
