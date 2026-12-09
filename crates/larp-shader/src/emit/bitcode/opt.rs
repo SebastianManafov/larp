@@ -1105,6 +1105,7 @@ impl Module {
         let mut read = InstSet::default();
         let mut facts = Facts::new(self.insts.len());
         let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
+        let mut join_key = Vec::new();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
@@ -1160,21 +1161,22 @@ impl Module {
                     let Op::Phi(incoming) = &self.insts[p as usize].op else {
                         continue;
                     };
-                    let mut key: Vec<(usize, V)> = Vec::with_capacity(incoming.len() + 1);
+                    join_key.clear();
+                    join_key.reserve(incoming.len() + 1);
                     for &(v, from) in incoming {
-                        key.push((from, resolve(&repl, v)));
+                        join_key.push((from, resolve(&repl, v)));
                     }
-                    key.sort_unstable();
+                    join_key.sort_unstable();
                     // The type too: an undefined value of one type is not
                     // that of another.
-                    key.push((ty.0 as usize, V::Global(u32::MAX)));
-                    match joins.get(&key) {
+                    join_key.push((ty.0 as usize, V::Global(u32::MAX)));
+                    match joins.get(&join_key) {
                         Some(&first) => {
                             repl[p as usize] = Some(first);
                             changed = true;
                         }
                         None => {
-                            joins.insert(key, V::Inst(p));
+                            joins.insert(std::mem::take(&mut join_key), V::Inst(p));
                         }
                     }
                 }
@@ -2635,6 +2637,32 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn merge_compares_phi_inputs_independently_of_incoming_order() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (one, two) = (k.m.i32(1), k.m.i32(2));
+        let x = k.m.call(k.b, k.reads, vec![one, one]);
+        let y = k.m.call(k.b, k.reads, vec![two, two]);
+        let condition = k.m.cmp(k.b, pred::IULT, x, y);
+        let (left, right, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(condition, left, right));
+        k.m.terminate(left, Term::Br(join));
+        k.m.terminate(right, Term::Br(join));
+        let first = k.m.phi(join, i32t);
+        let duplicate = k.m.phi(join, i32t);
+        let different = k.m.phi(join, i32t);
+        k.m.set_phi(first, vec![(x, left), (y, right)]);
+        k.m.set_phi(duplicate, vec![(y, right), (x, left)]);
+        k.m.set_phi(different, vec![(y, left), (x, right)]);
+        k.m.call(join, k.writes, vec![duplicate, different]);
+        k.m.terminate(join, Term::Ret);
+        let effects = k.m.effects();
+        assert!(k.m.merge(REUSE, &effects));
+        assert_eq!(stores(&k.m, join), [[first, different]]);
+        assert_eq!(k.m.blocks[join].phis.len(), 2);
     }
 
     #[test]
