@@ -54,38 +54,62 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
-        self.lookup(converter, &[input], || converter.convert(input))
+        self.lookup(converter, &[input], || converter.convert(input), |path| nonempty_file(path).then_some(()), |_| Some(()))
+            .map(|(path, ())| path)
     }
 
     /// The same key and conversion input as concatenating `parts`, without
     /// materializing that concatenation on cache hits, including coalesced misses.
     pub fn get_or_convert_parts(&self, converter: &dyn Converter, parts: &[&[u8]]) -> Result<PathBuf> {
-        self.lookup(converter, parts, || converter.convert(&parts.concat()))
+        self.lookup(converter, parts, || converter.convert(&parts.concat()), |path| nonempty_file(path).then_some(()), |_| Some(()))
+            .map(|(path, ())| path)
     }
 
-    fn lookup(
+    /// Decode the output as part of lookup. An unusable entry is rechecked
+    /// under the per-key lock and replaced atomically after one conversion.
+    pub fn get_or_decode_parts<T>(
+        &self,
+        converter: &dyn Converter,
+        parts: &[&[u8]],
+        decode: impl Fn(&[u8]) -> Option<T>,
+    ) -> Result<(PathBuf, T)> {
+        self.lookup(
+            converter,
+            parts,
+            || converter.convert(&parts.concat()),
+            |path| std::fs::read(path).ok().filter(|bytes| !bytes.is_empty()).and_then(|bytes| decode(&bytes)),
+            |bytes| decode(bytes),
+        )
+    }
+
+    fn lookup<T>(
         &self,
         converter: &dyn Converter,
         parts: &[&[u8]],
         convert: impl FnOnce() -> Result<Vec<u8>>,
-    ) -> Result<PathBuf> {
+        read: impl Fn(&Path) -> Option<T>,
+        decode: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Result<(PathBuf, T)> {
         let looking = larp_tracy::zone!("cache: look up");
         let key = CacheKey::from_parts(converter, parts);
         let path = self.path_for(&key);
-        let found = path.is_file();
+        let found = read(&path);
         drop(looking);
-        if found {
+        if let Some(value) = found {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
-            return Ok(path);
+            return Ok((path, value));
         }
-        // Skip the registry on hits; coalesce only concurrent misses for this path.
         let flight = Flight::new(&path);
         let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
-        if path.is_file() {
-            return Ok(path.clone());
+        if let Some(value) = read(&path) {
+            drop(_guard);
+            drop(flight);
+            return Ok((path, value));
         }
         let output = convert()
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        anyhow::ensure!(!output.is_empty(), "converter {} returned empty output", converter.id());
+        let value = decode(&output).with_context(|| format!("converter {} returned unusable output", converter.id()))?;
         let _zone = larp_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
@@ -115,13 +139,21 @@ impl Cache {
             let _ = std::fs::remove_file(&tmp);
             // A concurrent process may have published the same key while we
             // converted. If the destination now exists, treat it as a hit.
-            if path.is_file() {
-                return Ok(path.clone());
+            if let Some(value) = read(&path) {
+                drop(_guard);
+                drop(flight);
+                return Ok((path, value));
             }
         }
         published?;
-        Ok(path.clone())
+        drop(_guard);
+        drop(flight);
+        Ok((path, value))
     }
+}
+
+fn nonempty_file(path: &Path) -> bool {
+    path.metadata().is_ok_and(|meta| meta.is_file() && meta.len() != 0)
 }
 
 type FlightMap = HashMap<PathBuf, Arc<Mutex<()>>>;
@@ -212,6 +244,48 @@ mod tests {
         fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
             (self.0)(input)
         }
+    }
+
+    #[test]
+    fn empty_output_is_never_published_and_a_later_attempt_can_succeed() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let empty = TestConverter(|_: &[u8]| Ok(Vec::new()));
+        let path = cache.path_for(&CacheKey::new(&empty, b"data"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, []).unwrap();
+        assert!(cache.get_or_convert(&empty, b"data").is_err());
+        assert_eq!(path.metadata().unwrap().len(), 0);
+        let good = TestConverter(|input: &[u8]| Ok(input.to_vec()));
+        assert_eq!(cache.get_or_convert(&good, b"data").unwrap(), path);
+        assert_eq!(std::fs::read(path).unwrap(), b"data");
+    }
+
+    #[test]
+    fn concurrent_readers_repair_one_corrupt_entry_without_unlinking_it() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let calls = AtomicUsize::new(0);
+        let converter = TestConverter(|input: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(input.to_vec())
+        });
+        let path = cache.path_for(&CacheKey::new(&converter, b"complete"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"truncated").unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let converter = &converter;
+                scope.spawn(move || {
+                    let (_, value) = cache.get_or_decode_parts(converter, &[b"complete"], |bytes| {
+                        (bytes == b"complete").then_some(bytes.len())
+                    }).unwrap();
+                    assert_eq!(value, 8);
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(std::fs::read(path).unwrap(), b"complete");
     }
 
     #[test]

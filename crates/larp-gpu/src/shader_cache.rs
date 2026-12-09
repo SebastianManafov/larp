@@ -182,29 +182,17 @@ fn cached(
         translate,
         ran: AtomicBool::new(false),
     };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert_parts(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
-        };
-        if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
-        }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
-    }
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    let (path, shader) = cache
+        .get_or_decode_parts(&converter, &input, decode)
+        .map_err(|e| format!("{e:#}"))?;
+    let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
+        (&MISSES, "translated and cached")
+    } else {
+        (&HITS, "from the cache")
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+    tracing::trace!(path = %path.display(), "shader cache: {what}");
+    Ok(shader)
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
