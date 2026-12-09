@@ -85,6 +85,16 @@ fn wait_spin_us() -> u32 {
     })
 }
 
+/// Windows waits take whole milliseconds. Round a positive remainder up
+/// so an early poll does not shorten the requested wait by a whole tick.
+fn remaining_wait_ms(timeout_ms: u32, elapsed: Duration) -> u32 {
+    if timeout_ms == u32::MAX {
+        return timeout_ms;
+    }
+    let remaining = Duration::from_millis(u64::from(timeout_ms)).saturating_sub(elapsed);
+    remaining.as_nanos().div_ceil(1_000_000) as u32
+}
+
 /// Poll a waitable object briefly before making the requested blocking wait.
 ///
 /// A zero-timeout wait is not a peek: if the object is signaled, the call
@@ -92,15 +102,16 @@ fn wait_spin_us() -> u32 {
 /// the caller. Only WAIT_TIMEOUT is safe to retry. If the object is signaled
 /// after the last poll, it remains signaled for the final blocking wait.
 ///
-/// A finite timeout can be extended by the spin window plus one in-flight poll;
-/// INFINITE remains infinite because internal WAIT_TIMEOUT results are never returned.
+/// Charge polling to a finite wait's elapsed time. The host still controls
+/// timer granularity and scheduling; an infinite wait remains infinite.
 #[inline]
 fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u32) -> u32 {
     if timeout_ms == 0 || spin_us == 0 {
         return wait(timeout_ms);
     }
 
-    let deadline = Instant::now() + Duration::from_micros(u64::from(spin_us));
+    let started = Instant::now();
+    let deadline = started + Duration::from_micros(u64::from(spin_us));
     let mut first_poll = true;
     loop {
         if !first_poll && Instant::now() >= deadline {
@@ -127,7 +138,7 @@ fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u3
         }
     }
 
-    wait(timeout_ms)
+    wait(remaining_wait_ms(timeout_ms, started.elapsed()))
 }
 
 /// Alertable waits are passed straight through so APC delivery remains exactly
@@ -234,22 +245,24 @@ mod tests {
     }
 
     #[test]
-    fn final_wait_keeps_the_callers_original_timeout() {
-        for original_timeout in [17, u32::MAX] {
-            let mut calls = Vec::new();
-            let result = wait_with_spin(original_timeout, 1, |timeout| {
-                calls.push(timeout);
-                if timeout == 0 {
-                    WAIT_TIMEOUT
-                } else {
-                    WAIT_OBJECT_0
-                }
-            });
+    fn finite_wait_subtracts_elapsed_time_and_rounds_the_remainder_up() {
+        assert_eq!(remaining_wait_ms(17, Duration::from_micros(1)), 17);
+        assert_eq!(remaining_wait_ms(17, Duration::from_micros(2_500)), 15);
+        assert_eq!(remaining_wait_ms(17, Duration::from_micros(16_999)), 1);
+        assert_eq!(remaining_wait_ms(17, Duration::from_millis(17)), 0);
+        assert_eq!(remaining_wait_ms(17, Duration::from_millis(30)), 0);
+    }
 
-            assert_eq!(result, WAIT_OBJECT_0);
-            assert_eq!(calls.first(), Some(&0));
-            assert_eq!(calls.last(), Some(&original_timeout));
-        }
+    #[test]
+    fn final_wait_preserves_an_infinite_timeout() {
+        let mut calls = Vec::new();
+        let result = wait_with_spin(u32::MAX, 1, |timeout| {
+            calls.push(timeout);
+            if timeout == 0 { WAIT_TIMEOUT } else { WAIT_OBJECT_0 }
+        });
+        assert_eq!(result, WAIT_OBJECT_0);
+        assert_eq!(calls.first(), Some(&0));
+        assert_eq!(calls.last(), Some(&u32::MAX));
     }
 
     #[test]
