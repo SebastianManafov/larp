@@ -309,6 +309,41 @@ fn encode(s: &HostShader) -> Vec<u8> {
     out
 }
 
+// A DXBC container header has a 32-byte fixed prefix followed by its
+// chunk offset table. Check framing without hashing the bytecode again.
+fn framed_dxil(bytes: &[u8]) -> bool {
+    if bytes.len() < 32 || &bytes[..4] != b"DXBC" {
+        return false;
+    }
+    let declared = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) as usize;
+    let chunks = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]) as usize;
+    declared == bytes.len() && chunks != 0 && chunks <= (bytes.len() - 32) / 4
+}
+
+#[cfg(test)]
+fn test_dxil(tag: u8) -> Vec<u8> {
+    let mut bytes = vec![0; 45];
+    bytes[..4].copy_from_slice(b"DXBC");
+    bytes[24..28].copy_from_slice(&45u32.to_le_bytes());
+    bytes[28..32].copy_from_slice(&1u32.to_le_bytes());
+    bytes[32..36].copy_from_slice(&36u32.to_le_bytes());
+    bytes[36..40].copy_from_slice(b"DXIL");
+    bytes[40..44].copy_from_slice(&1u32.to_le_bytes());
+    bytes[44] = tag;
+    bytes
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_empty_truncated_and_impossible_dxil_framing() {
+    let mut bytes = test_dxil(7);
+    assert!(framed_dxil(&bytes));
+    assert!(!framed_dxil(&[]));
+    assert!(!framed_dxil(&bytes[..44]));
+    bytes[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(!framed_dxil(&bytes));
+}
+
 fn decode(bytes: &[u8]) -> Option<HostShader> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
@@ -330,7 +365,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         return None;
     }
     let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
+    let dxil_len = r.word()? as usize;
+    let dxil = r.take(dxil_len)?;
+    if !framed_dxil(dxil) {
+        return None;
+    }
+    let dxil = dxil.to_vec();
     let n = r.word()? as usize;
     let mut user_data = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -470,7 +510,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     let stub = |tag: u8| -> HostShader {
         HostShader {
             stage: HwStage::Cs,
-            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+            dxil: test_dxil(tag),
             user_data: Vec::new(),
             samplers: Vec::new(),
             static_samplers: Vec::new(),
@@ -504,7 +544,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
                 Ok(stub(tag))
             })
             .expect("cached lookup");
-            assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
+            assert_eq!(got.dxil, test_dxil(tag));
         }
         misses.load(Ordering::Relaxed)
     };
