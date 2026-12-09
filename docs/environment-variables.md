@@ -176,3 +176,30 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_FSR_PRE_EXPOSURE` | positive finite float (e.g. `0.25`) | title default | Experimental AMD FSR-only override for `DispatchUpscale::pre_exposure`. Invalid, zero, negative, NaN and infinite values are ignored. Ignored by DLSS and DittoSR. |
 | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Caches up to 16,384 canonicalized `(address, desc)` lookups per thread in `resource::texture_at`. Repeated hits avoid the `PLACED_TEXTURES` mutex at a cost of up to ~1 MiB per recording thread. Tested on RTX 5090 under Linux (Proton / vkd3d-proton) and native Windows D3D12. The Windows run showed no consistent 1% low improvement in a GPU-bound scene. [Windows measurements](https://github.com/gamingwithhomie/larp/pull/1279#issuecomment-7464163000) |
 | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
+
+### Experimental Windows background worker scheduling
+
+These controls are independent and are read at startup. The default uses the
+existing scheduler and worker counts. Restart with an experimental variable
+unset to revert it.
+
+| Variable | Values | Effect |
+| --- | --- | --- |
+| `LARP_PRELOAD_STARTUP_THREADS` | Integer, clamped to 1–32 | Pipeline worker limit during the initial menu hold. |
+| `LARP_PRELOAD_STEADY_THREADS` | Integer, clamped to 1–32 | Pipeline worker limit after the initial menu hold, including world loading. |
+| `LARP_PIPELINE_BACKGROUND_CPU` | `efficient` | Select the allowed CPU sets in the lowest efficiency class for ordinary compiles. Clear the selection for demand compiles and when the existing inversion boost raises a worker. |
+| `LARP_DSTORAGE_BACKGROUND_CPU` | `efficient` | Select efficient CPU sets only for low-priority reads without a transient mip destination. Normal/high priority reads and mip landing use the process default CPU sets. |
+
+Unset or invalid phase counts fall back to the corresponding existing limit.
+The legacy `LARP_PRELOAD_THREADS` and `LARP_PRELOAD_CPU` still set both fallback
+counts. A smaller startup count parks excess workers until the hold ends. A
+smaller steady count retires excess workers when the hold ends.
+
+CPU selection leaves the process affinity, title placement (`LARP_CORES`),
+and driver-created threads alone. It uses Windows CPU-set IDs filtered by the
+process affinity, default CPU sets and CPU-set allocation. It falls back to
+Windows scheduling under Wine, on multi-group or homogeneous hosts, or when
+discovery fails. Topology is sampled at first use. Restart after changing CPU
+availability. Storage selection does not preempt a read already in flight.
+Worker and driver scheduling, dispatch latency, and energy on the target
+remain to be measured.

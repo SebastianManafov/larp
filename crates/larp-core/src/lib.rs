@@ -13,6 +13,7 @@ pub mod pad;
 pub mod policy;
 pub mod runinfo;
 pub mod switch;
+pub mod worker_cpu;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

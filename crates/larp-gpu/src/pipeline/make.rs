@@ -1570,6 +1570,14 @@ pub fn holding_input() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
 
+fn release_hold() {
+    // Change the phase under the same lock used by workers checking whether
+    // they can take a job, so a parked worker cannot miss the notification.
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    HOLD.store(false, Ordering::Relaxed);
+    AVAILABLE.notify_all();
+}
+
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
 /// The title's render phases are built ([`wait_until_all_made`] returned):
@@ -1674,7 +1682,7 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
-                    HOLD.store(false, Ordering::Relaxed);
+                    release_hold();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -1729,7 +1737,7 @@ fn progress() {
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         note_hold_ended();
-        HOLD.store(false, Ordering::Relaxed);
+        release_hold();
     }
 }
 
@@ -1976,15 +1984,29 @@ fn start(p: &Arc<Pending>, priority: u8) {
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        let (steady, startup) = worker_count();
+        if holding_input() && startup < steady {
+            AVAILABLE.notify_all();
+        } else {
+            AVAILABLE.notify_one();
+        }
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+fn next(worker: usize, steady: usize, startup: usize) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
-            return p;
+        let holding = holding_input();
+        if leaves(worker, steady, holding) {
+            queue.done(worker);
+            return None;
+        }
+        if worker < active_workers(holding, steady, startup) {
+            if let Some(p) = queue.pop(worker) {
+                return Some(p);
+            }
+        } else {
+            queue.done(worker);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -2009,13 +2031,27 @@ fn next(worker: usize) -> Arc<Pending> {
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
 /// `low`, `medium`, `high`, `max` or a number.
 fn worker_count() -> (usize, usize) {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
-    let env_val = std::env::var("LARP_PRELOAD_THREADS")
-        .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
-        .ok();
-    let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    static COUNTS: OnceLock<(usize, usize)> = OnceLock::new();
+    *COUNTS.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let ram_gib = total_ram_gib();
+        let legacy = std::env::var("LARP_PRELOAD_THREADS").or_else(|_| std::env::var("LARP_PRELOAD_CPU")).ok();
+        let steady = std::env::var("LARP_PRELOAD_STEADY_THREADS").ok();
+        let startup = std::env::var("LARP_PRELOAD_STARTUP_THREADS").ok();
+        let (workers, while_held) = worker_counts(logical, ram_gib, legacy.as_deref(), steady.as_deref(), startup.as_deref());
+        tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline worker limits");
+        (workers, while_held)
+    })
+}
+
+fn worker_counts(
+    logical: usize,
+    ram_gib: Option<u64>,
+    legacy: Option<&str>,
+    steady: Option<&str>,
+    startup: Option<&str>,
+) -> (usize, usize) {
+    let asked = match legacy.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => Some((logical / 4).max(1)),
         Some("medium" | "med") => Some((logical / 2).max(2)),
         Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
@@ -2023,12 +2059,14 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let (workers, while_held) = match asked {
-        Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
-    };
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
-    (workers, while_held)
+    let default_steady = asked.unwrap_or_else(|| default_workers_for(logical, ram_gib));
+    let default_startup = asked.unwrap_or_else(|| hold_workers_for(logical, ram_gib));
+    let count = |value: Option<&str>| value.and_then(|v| v.trim().parse::<usize>().ok()).map(|n| n.clamp(1, 32));
+    (count(steady).unwrap_or(default_steady), count(startup).unwrap_or(default_startup))
+}
+
+fn active_workers(holding: bool, steady: usize, startup: usize) -> usize {
+    if holding { startup } else { steady }
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -2109,13 +2147,16 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held) = worker_count();
-        for i in 0..while_held {
+        let mut i = 0;
+        for _ in 0..steady.max(while_held) {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
             }
+            WORKERS.fetch_add(1, Ordering::Relaxed);
             let spawned = builder.spawn(move || {
                     register_worker(i);
+                    let cpu_policy = pipeline_cpu_policy();
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
                     let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
@@ -2125,13 +2166,11 @@ fn workers() -> bool {
                     };
                     let mut raised: Option<bool> = None;
                     loop {
-                        if leaves(i, steady, holding_input()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
+                        let asked = Instant::now();
+                        let Some(p) = next(i, steady, while_held) else {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
-                        }
-                        let asked = Instant::now();
-                        let p = next(i);
+                        };
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2149,6 +2188,19 @@ fn workers() -> bool {
                         raised = set_own_priority(lock, mark, raised, want, |normal| {
                             set_own_thread_priority(normal);
                         });
+                        if cpu_policy.enabled() {
+                            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let background = mark.load(Ordering::Relaxed) != BOOST_RAISED
+                                && p.asked.load(Ordering::Relaxed) == u64::MAX
+                                && !want;
+                            // SAFETY: this worker owns its selection, serialized with boost_maker.
+                            unsafe {
+                                cpu_policy.select(
+                                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                                    background,
+                                );
+                            }
+                        }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         {
@@ -2168,14 +2220,20 @@ fn workers() -> bool {
                     }
                 });
             if let Err(e) = spawned {
+                WORKERS.fetch_sub(1, Ordering::Relaxed);
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
             } else {
-                WORKERS.fetch_add(1, Ordering::Relaxed);
+                i += 1;
                 running = true;
             }
         }
         running
     })
+}
+
+fn pipeline_cpu_policy() -> &'static larp_core::worker_cpu::Policy {
+    static POLICY: OnceLock<larp_core::worker_cpu::Policy> = OnceLock::new();
+    POLICY.get_or_init(|| larp_core::worker_cpu::Policy::from_env("LARP_PIPELINE_BACKGROUND_CPU"))
 }
 
 /// Whether the workers run at normal priority while the title is held at
@@ -2394,7 +2452,9 @@ fn boost_maker(p: &Pending) {
         handle != 0
             && unsafe {
                 use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
-                SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0
+                let handle = handle as windows_sys::Win32::Foundation::HANDLE;
+                pipeline_cpu_policy().select(handle, false);
+                SetThreadPriority(handle, THREAD_PRIORITY_NORMAL) != 0
             }
     });
     if raised {
@@ -2817,6 +2877,18 @@ mod tests {
         queue.push(&b, QUEUED);
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue), ["b"]);
+    }
+
+    #[test]
+    fn separate_worker_counts_override_only_the_requested_phase() {
+        assert_eq!(worker_counts(24, Some(63), None, None, None), (16, 16));
+        assert_eq!(worker_counts(24, Some(63), Some("low"), Some("8"), None), (8, 6));
+        assert_eq!(worker_counts(24, Some(63), Some("low"), None, Some(" 12 ")), (6, 12));
+        assert_eq!(worker_counts(24, Some(63), Some("medium"), Some("bad"), Some("100")), (12, 32));
+        assert_eq!(worker_counts(24, Some(63), None, Some("0"), Some("bad")), (1, 16));
+        assert_eq!(active_workers(true, 8, 4), 4);
+        assert_eq!(active_workers(false, 8, 4), 8);
+        assert_eq!(active_workers(true, 4, 8), 8);
     }
 
     #[test]

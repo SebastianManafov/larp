@@ -529,6 +529,8 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    #[cfg(windows)]
+    background: bool,
 }
 
 // SAFETY: as for `Lane`.
@@ -663,6 +665,11 @@ fn work(scheduler: &'static Scheduler) {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
     }
+    #[cfg(windows)]
+    let policy = {
+        static POLICY: OnceLock<larp_core::worker_cpu::Policy> = OnceLock::new();
+        POLICY.get_or_init(|| larp_core::worker_cpu::Policy::from_env("LARP_DSTORAGE_BACKGROUND_CPU"))
+    };
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -670,6 +677,11 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        #[cfg(windows)]
+        // SAFETY: this is our own worker and nothing else sets its CPU selection.
+        unsafe {
+            policy.select(windows_sys::Win32::System::Threading::GetCurrentThread(), job.background);
+        }
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
@@ -790,6 +802,8 @@ impl Lanes {
             lane: id,
             seq,
             request,
+            #[cfg(windows)]
+            background: class == 0 && into.is_none(),
             into,
             staging,
             queued,
