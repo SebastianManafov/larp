@@ -471,17 +471,14 @@ pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// Sort and compact one object's byte ranges in their existing allocation.
 pub(crate) fn join_in_place(ranges: &mut Vec<(usize, usize)>) {
     ranges.sort_unstable();
-    let mut write = 0;
-    for read in 0..ranges.len() {
-        let (from, to) = ranges[read];
-        if write > 0 && from <= ranges[write - 1].1 {
-            ranges[write - 1].1 = ranges[write - 1].1.max(to);
+    ranges.dedup_by(|next, last| {
+        if next.0 <= last.1 {
+            last.1 = last.1.max(next.1);
+            true
         } else {
-            ranges[write] = (from, to);
-            write += 1;
+            false
         }
-    }
-    ranges.truncate(write);
+    });
 }
 
 #[cfg(test)]
