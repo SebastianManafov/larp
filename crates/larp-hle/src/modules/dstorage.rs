@@ -740,20 +740,21 @@ impl Lanes {
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
-        let (_, winner_id, winner_seq, winner_staging) = self
+        let (_, winner_id, winner_seq, winner_request) = self
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
                 let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
+                Some((key(l, *seq), id, *seq, req))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
 
-        let id = if fits(winner_staging) {
+        let winner_staging = staging_bytes(winner_request);
+        let (id, staging) = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
                 self.blocked = None;
             }
-            winner_id
+            (winner_id, winner_staging)
         } else {
             // Preserve accumulated bypasses if another blocked leader takes
             // over while `staged > 0` so alternating leaders cannot starve.
@@ -770,15 +771,15 @@ impl Lanes {
                 stats::refused();
                 return None;
             }
-            let Some(bypass_id) = self
+            let Some((_, bypass_id, bypass_staging)) = self
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
                     let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                    let bytes = staging_bytes(req);
+                    fits(bytes).then_some((key(l, *seq), id, bytes))
                 })
-                .min_by_key(|&(k, _)| k)
-                .map(|(_, id)| id)
+                .min_by_key(|&(k, _, _)| k)
             else {
                 self.starved = true;
                 stats::refused();
@@ -787,12 +788,11 @@ impl Lanes {
             if let Some(blocked) = &mut self.blocked {
                 blocked.bypasses += 1;
             }
-            bypass_id
+            (bypass_id, bypass_staging)
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
-        let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
