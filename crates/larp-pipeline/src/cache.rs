@@ -13,11 +13,17 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter, &[input])
+    }
+
+    fn from_parts(converter: &dyn Converter, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -48,8 +54,23 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
+        self.lookup(converter, &[input], || converter.convert(input))
+    }
+
+    /// The same key and conversion input as concatenating `parts`, without
+    /// materializing that concatenation on cache hits, including coalesced misses.
+    pub fn get_or_convert_parts(&self, converter: &dyn Converter, parts: &[&[u8]]) -> Result<PathBuf> {
+        self.lookup(converter, parts, || converter.convert(&parts.concat()))
+    }
+
+    fn lookup(
+        &self,
+        converter: &dyn Converter,
+        parts: &[&[u8]],
+        convert: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<PathBuf> {
         let looking = larp_tracy::zone!("cache: look up");
-        let key = CacheKey::new(converter, input);
+        let key = CacheKey::from_parts(converter, parts);
         let path = self.path_for(&key);
         let found = path.is_file();
         drop(looking);
@@ -63,8 +84,7 @@ impl Cache {
         if path.is_file() {
             return Ok(path.clone());
         }
-        let output = converter
-            .convert(input)
+        let output = convert()
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let _zone = larp_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
@@ -192,6 +212,22 @@ mod tests {
         fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
             (self.0)(input)
         }
+    }
+
+    #[test]
+    fn segmented_and_contiguous_inputs_share_the_cache_key_and_output() {
+        let dir = TestDir::new();
+        let calls = AtomicUsize::new(0);
+        let converter = TestConverter(|input: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(input, b"buildcontainer");
+            Ok(input.iter().rev().copied().collect())
+        });
+        let path = dir.0.get_or_convert_parts(&converter, &[b"build", b"", b"container"]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"reniatnocdliub");
+        assert_eq!(dir.0.get_or_convert(&converter, b"buildcontainer").unwrap(), path);
+        assert_eq!(dir.0.get_or_convert_parts(&converter, &[b"b", b"uildcontainer"]).unwrap(), path);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
