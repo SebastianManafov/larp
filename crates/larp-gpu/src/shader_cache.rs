@@ -315,9 +315,30 @@ fn framed_dxil(bytes: &[u8]) -> bool {
     if bytes.len() < 32 || &bytes[..4] != b"DXBC" {
         return false;
     }
-    let declared = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) as usize;
-    let chunks = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]) as usize;
-    declared == bytes.len() && chunks != 0 && chunks <= (bytes.len() - 32) / 4
+    let word = |at: usize| {
+        let end = at.checked_add(4)?;
+        Some(u32::from_le_bytes(bytes.get(at..end)?.try_into().ok()?) as usize)
+    };
+    (|| {
+        let declared = word(24)?;
+        let chunks = word(28)?;
+        if declared != bytes.len() || chunks == 0 || chunks > 256 || chunks > (bytes.len() - 32) / 4 {
+            return None;
+        }
+        let table_end = 32 + chunks * 4;
+        let mut has_dxil = false;
+        for i in 0..chunks {
+            let at = word(32 + i * 4)?;
+            let header_end = at.checked_add(8)?;
+            let header = bytes.get(at..header_end)?;
+            let payload = word(at + 4)?;
+            if at < table_end || payload > bytes.len() - header_end {
+                return None;
+            }
+            has_dxil |= &header[..4] == b"DXIL" && payload != 0;
+        }
+        has_dxil.then_some(())
+    })().is_some()
 }
 
 #[cfg(test)]
@@ -340,7 +361,13 @@ fn rejects_empty_truncated_and_impossible_dxil_framing() {
     assert!(framed_dxil(&bytes));
     assert!(!framed_dxil(&[]));
     assert!(!framed_dxil(&bytes[..44]));
-    bytes[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut invalid_count = bytes.clone();
+    invalid_count[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(!framed_dxil(&invalid_count));
+    let mut invalid_offset = bytes.clone();
+    invalid_offset[32..36].copy_from_slice(&44u32.to_le_bytes());
+    assert!(!framed_dxil(&invalid_offset));
+    bytes[36..40].copy_from_slice(b"STAT");
     assert!(!framed_dxil(&bytes));
 }
 
