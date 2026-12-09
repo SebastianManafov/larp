@@ -767,6 +767,44 @@ impl Module {
                     };
                     return Some(self.k(ty, bits, r));
                 }
+                // Unsigned powers of two have exact shift/mask forms at
+                // every integer width. Signed division has different rounding.
+                if let Some(divisor) = kb.filter(|n| *n > 1 && n.is_power_of_two()) {
+                    let replacement = match op {
+                        Bin::UDiv => Some((Bin::LShr, u64::from(divisor.trailing_zeros()))),
+                        Bin::URem => Some((Bin::And, divisor - 1)),
+                        _ => None,
+                    };
+                    if let Some((new_op, constant)) = replacement {
+                        let constant = self.k(ty, bits, constant);
+                        self.insts[i as usize].op = Op::Bin(new_op, a, constant);
+                        *changed = true;
+                        return None;
+                    }
+                }
+                // Fuse adjacent constant masks, even when the inner value
+                // has other users. Only the outer use changes.
+                if matches!(op, Bin::Or | Bin::Xor) {
+                    let variable = ka.map(|n| (b, n)).or_else(|| kb.map(|n| (a, n)));
+                    if let Some((V::Inst(inner), outer)) = variable
+                        && let Op::Bin(inner_op, x, y) = self.insts[inner as usize].op
+                        && inner_op == op
+                        && let Some((base, inner)) = self.int_k(x).map(|(_, n)| (y, n))
+                            .or_else(|| self.int_k(y).map(|(_, n)| (x, n)))
+                    {
+                        let combined = match op {
+                            Bin::Or => inner | outer,
+                            _ => inner ^ outer,
+                        };
+                        if combined == 0 {
+                            return Some(base);
+                        }
+                        let constant = self.k(ty, bits, combined);
+                        self.insts[i as usize].op = Op::Bin(op, base, constant);
+                        *changed = true;
+                        return None;
+                    }
+                }
                 match (op, ka, kb) {
                     (
                         Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
@@ -2637,6 +2675,38 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn folds_integer_masks_and_lowers_only_power_of_two_unsigned_divisors() {
+        let mut k = kit();
+        let zero = k.m.i32(0);
+        let x = k.m.call(k.b, k.reads, vec![zero, zero]);
+        let mask_a = k.m.i32(0xff0000);
+        let mask_b = k.m.i32(0x00ff00);
+        let first = k.m.bin(k.b, Bin::Or, mask_a, x);
+        let second = k.m.bin(k.b, Bin::Or, first, mask_b);
+        let n = k.m.i32(0x8000_0000);
+        let divisor = k.m.i32(3);
+        let q = k.m.bin(k.b, Bin::UDiv, x, n);
+        let r = k.m.bin(k.b, Bin::URem, x, n);
+        let unchanged = k.m.bin(k.b, Bin::UDiv, x, divisor);
+        k.m.call(k.b, k.writes, vec![second, q]);
+        k.m.call(k.b, k.writes, vec![r, unchanged]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(ALL);
+        let rhs = |v, expected: Bin| {
+            let V::Inst(i) = v else { panic!("expected an instruction") };
+            let Op::Bin(op, a, b) = k.m.insts[i as usize].op else { panic!("expected a binary op") };
+            assert!(op == expected);
+            assert_eq!(a, x);
+            k.m.int_k(b).unwrap().1
+        };
+        assert_eq!(rhs(second, Bin::Or), 0xffff00);
+        assert_eq!(rhs(q, Bin::LShr), 31);
+        assert_eq!(rhs(r, Bin::And), 0x7fff_ffff);
+        assert_eq!(rhs(unchanged, Bin::UDiv), 3);
+        assert!(!k.m.blocks[k.b].body.contains(&match first { V::Inst(i) => i, _ => unreachable!() }));
     }
 
     #[test]
