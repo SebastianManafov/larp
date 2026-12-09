@@ -499,6 +499,46 @@ fn joins_copy_ranges_without_a_second_allocation() {
     assert_eq!(ranges.capacity(), 16);
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "release microbenchmark"]
+fn benchmark_copy_range_compaction() {
+    use std::{hint::black_box, time::Instant};
+
+    fn previous(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+        ranges.sort_unstable();
+        let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (from, to) in ranges {
+            match out.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => out.push((from, to)),
+            }
+        }
+        out
+    }
+
+    // Large enough to include nested, adjacent and disjoint intervals.
+    let workload: Vec<_> = (0..4096)
+        .map(|i| {
+            let from = (i * 197 % 4096) * 32;
+            (from, from + 16 + (i % 5) * 16)
+        })
+        .collect();
+    type Join = fn(Vec<(usize, usize)>) -> Vec<(usize, usize)>;
+    let variants: [(&str, Join); 2] = [("previous", previous), ("in-place", joined)];
+    assert_eq!(previous(workload.clone()), joined(workload.clone()));
+    for trial in 0..7 {
+        for offset in 0..2 {
+            let (name, join) = variants[(trial + offset) % 2];
+            let start = Instant::now();
+            for _ in 0..400 {
+                black_box(join(black_box(workload.clone())));
+            }
+            println!("{name}: {:.3} ms", start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+}
+
 /// A declared range of a copy in the card's memory, as the compare on the
 /// card takes it: its offsets in the copy, its first 64 KiB piece (pieces
 /// are cut at multiples of 64 KiB of title memory; piece 0 holds offset
