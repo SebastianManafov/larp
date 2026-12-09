@@ -5328,16 +5328,27 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
+#[derive(Debug, PartialEq, Eq)]
+enum RelayBlocked {
+    Pending(usize, u64),
+    DeviceRemoved,
+}
+
 fn landable(
     line: impl IntoIterator<Item = Option<(usize, u64)>>,
     completed: [u64; 2],
-) -> Result<usize, (usize, u64)> {
+) -> Result<usize, RelayBlocked> {
+    // ID3D12Fence::GetCompletedValue returns UINT64_MAX after device loss.
+    // No queue progress can be inferred from that sentinel.
+    if completed.contains(&u64::MAX) {
+        return Err(RelayBlocked::DeviceRemoved);
+    }
     let mut count = 0;
     for fence in line {
         if let Some((queue, target)) = fence
             && target > completed[queue]
         {
-            return if count == 0 { Err((queue, target)) } else { Ok(count) };
+            return if count == 0 { Err(RelayBlocked::Pending(queue, target)) } else { Ok(count) };
         }
         count += 1;
     }
@@ -5348,10 +5359,19 @@ fn landable(
 #[test]
 fn relay_lands_only_the_completed_ordered_prefix() {
     let line = [Some((0, 4)), None, Some((1, 2)), Some((0, 5)), None];
-    assert_eq!(landable(line, [3, 10]), Err((0, 4)));
+    assert_eq!(landable(line, [3, 10]), Err(RelayBlocked::Pending(0, 4)));
     assert_eq!(landable(line, [10, 1]), Ok(2));
     assert_eq!(landable(line, [4, 2]), Ok(3));
     assert_eq!(landable(line, [5, 2]), Ok(5));
+}
+
+#[cfg(test)]
+#[test]
+fn relay_does_not_treat_device_removal_as_fence_completion() {
+    let line = [Some((0, 4)), None, Some((1, 2))];
+    for values in [[u64::MAX, 2], [4, u64::MAX]] {
+        assert_eq!(landable(line, values), Err(RelayBlocked::DeviceRemoved));
+    }
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -7372,7 +7392,11 @@ fn relay_worker() {
         };
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
-            Err((queue, target)) => {
+            Err(RelayBlocked::DeviceRemoved) => {
+                // The line lock is out of scope before diagnostics inspect the relay.
+                fail(format_args!("the GPU stopped reporting relay fence completion"));
+            }
+            Err(RelayBlocked::Pending(queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
