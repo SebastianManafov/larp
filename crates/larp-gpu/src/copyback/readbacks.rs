@@ -418,6 +418,20 @@ pub(crate) struct Back {
     frame: u64,
 }
 
+fn clip_to_readback((from, to): (usize, usize), start: usize, len: usize) -> Option<(usize, usize)> {
+    let from = from.saturating_sub(start);
+    let to = to.saturating_sub(start).min(len);
+    (from < to).then_some((from, to))
+}
+
+#[cfg(test)]
+#[test]
+fn readback_offsets_preserve_partial_writes_and_ignore_outside_ranges() {
+    assert_eq!(clip_to_readback((50, 105), 100, 20), Some((0, 5)));
+    assert_eq!(clip_to_readback((119, 130), 100, 20), Some((19, 20)));
+    assert_eq!(clip_to_readback((50, 100), 100, 20), None);
+    assert_eq!(clip_to_readback((120, 130), 100, 20), None);
+}
 /// The ranges of readback objects the lists of `runs` declared written
 /// (`HostList::readback_writes`), joined per object generation, with one
 /// read-back buffer per object; with the check,
@@ -429,21 +443,16 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     }
     let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
     for run in runs {
-        for Writes { shadow, mut ranges } in run.readback_writes() {
-            let Some(rb) = shadow.readback().cloned() else { continue };
-            ranges.retain_mut(|(from, to)| {
-                *from = from.saturating_sub(rb.start);
-                *to = to.saturating_sub(rb.start).min(rb.len);
-                *from < *to
-            });
-            if ranges.is_empty() {
-                continue;
+        run.visit_readback_writes(|Writes { shadow, ranges }| {
+            let Some(rb) = shadow.readback() else { return };
+            let mut offsets = ranges.iter().copied().filter_map(|range| clip_to_readback(range, rb.start, rb.len));
+            let Some(first) = offsets.next() else { return };
+            let offsets = std::iter::once(first).chain(offsets);
+            match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, rb)) {
+                Some((_, _, merged)) => merged.extend(offsets),
+                None => writes.push((rb.clone(), shadow.clone(), offsets.collect())),
             }
-            match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
-                Some((_, _, merged)) => merged.extend(ranges),
-                None => writes.push((rb, shadow, ranges)),
-            }
-        }
+        });
     }
     if !writes.is_empty() {
         add(WRITER_SUBMISSIONS, 1);

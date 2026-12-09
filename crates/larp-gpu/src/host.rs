@@ -13049,10 +13049,12 @@ impl HostList {
         }
     }
 
-    /// For `crate::copyback`: the readback objects' ranges the list
-    /// declared written since its reset ([`HostList::note_readback`]).
-    pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
-        self.deferred().readbacks.clone()
+    /// Visits the list's readback declarations without cloning its metadata.
+    /// The caller must not take other locks or call back into this list.
+    pub(crate) fn visit_readback_writes(&self, mut visit: impl FnMut(&crate::copyback::readbacks::Writes)) {
+        for writes in &self.deferred().readbacks {
+            visit(writes);
+        }
     }
 
     /// For `crate::copyback`: copies of readback objects recorded behind
