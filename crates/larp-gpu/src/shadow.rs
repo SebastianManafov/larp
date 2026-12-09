@@ -464,15 +464,39 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 
 /// Ranges in order, those that overlap or touch as one.
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    join_in_place(&mut ranges);
+    ranges
+}
+
+/// Sort and compact one object's byte ranges in their existing allocation.
+pub(crate) fn join_in_place(ranges: &mut Vec<(usize, usize)>) {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut write = 0;
+    for read in 0..ranges.len() {
+        let (from, to) = ranges[read];
+        if write > 0 && from <= ranges[write - 1].1 {
+            ranges[write - 1].1 = ranges[write - 1].1.max(to);
+        } else {
+            ranges[write] = (from, to);
+            write += 1;
         }
     }
-    out
+    ranges.truncate(write);
+}
+
+#[cfg(test)]
+#[test]
+fn joins_copy_ranges_without_a_second_allocation() {
+    let mut ranges = Vec::with_capacity(16);
+    ranges.extend([(99, 100), (7, 9), (3, 5), (5, 7), (4, 8), (101, 102)]);
+    let allocation = ranges.as_ptr();
+    join_in_place(&mut ranges);
+    assert_eq!(ranges, [(3, 9), (99, 100), (101, 102)]);
+    assert_eq!(ranges.as_ptr(), allocation);
+    ranges.clear();
+    join_in_place(&mut ranges);
+    assert!(ranges.is_empty());
+    assert_eq!(ranges.capacity(), 16);
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
