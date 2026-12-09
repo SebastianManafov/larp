@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [main, amd-test, linux-test, optimization/alder-lake-ampere]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
@@ -152,23 +152,23 @@ jobs:
 
       - name: Run workspace unit tests
         if: steps.filter.outputs.code_changed == 'true'
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Verify PR #376 Windows PSO blob scoping test
         if: steps.filter.outputs.code_changed == 'true'
-        run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+        run: cargo test --locked -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
 
       - name: Check diagnostics feature build
         if: steps.filter.outputs.code_changed == 'true'
-        run: cargo check --workspace --features diagnostics
+        run: cargo check --locked --workspace --features diagnostics
 
       - name: Run shader tests with diagnostics
         if: steps.filter.outputs.code_changed == 'true'
-        run: cargo test -p larp-shader --features diagnostics
+        run: cargo test --locked -p larp-shader --features diagnostics
 
       - name: Build release binary
         if: steps.filter.outputs.code_changed == 'true'
-        run: cargo build --release -p larp
+        run: cargo build --locked --release -p larp
 
       - name: Upload PR test binary (7-day artifact, trusted authors only)
         if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
@@ -176,5 +176,26 @@ jobs:
         with:
           name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
           path: target/release/larp.exe
+          retention-days: 7
+          if-no-files-found: error
+
+
+      - name: Stage experimental binary and replacement shaders
+        if: github.event_name == 'push' && github.ref == 'refs/heads/optimization/alder-lake-ampere'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path artifact/bin | Out-Null
+          Copy-Item target/release/larp.exe artifact/bin/
+          Copy-Item target/shader-replace artifact/bin/ -Recurse
+          if (!(Get-ChildItem artifact/bin/shader-replace -Filter *.dxil -Recurse)) {
+            throw 'The Windows build produced no replacement shader bytecode'
+          }
+
+      - name: Upload experimental Windows build
+        if: github.event_name == 'push' && github.ref == 'refs/heads/optimization/alder-lake-ampere'
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-alder-lake-ampere-windows-${{ github.sha }}
+          path: artifact/bin/
           retention-days: 7
           if-no-files-found: error
