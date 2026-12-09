@@ -670,6 +670,8 @@ fn work(scheduler: &'static Scheduler) {
         static POLICY: OnceLock<larp_core::worker_cpu::Policy> = OnceLock::new();
         POLICY.get_or_init(|| larp_core::worker_cpu::Policy::from_env("LARP_DSTORAGE_BACKGROUND_CPU"))
     };
+    #[cfg(windows)]
+    let selection = larp_core::worker_cpu::Selection::new();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -680,7 +682,7 @@ fn work(scheduler: &'static Scheduler) {
         #[cfg(windows)]
         // SAFETY: this is our own worker and nothing else sets its CPU selection.
         unsafe {
-            policy.select(windows_sys::Win32::System::Threading::GetCurrentThread(), job.background);
+            policy.select(windows_sys::Win32::System::Threading::GetCurrentThread(), &selection, job.background);
         }
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());

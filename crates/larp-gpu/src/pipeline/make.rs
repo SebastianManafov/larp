@@ -2162,6 +2162,8 @@ fn workers() -> bool {
             let spawned = builder.spawn(move || {
                     let _registration = register_worker(i);
                     let cpu_policy = pipeline_cpu_policy();
+                    let local_selection = larp_core::worker_cpu::Selection::new();
+                    let selection = WORKER_SELECTIONS.get(i).unwrap_or(&local_selection);
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
                     let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
@@ -2202,6 +2204,7 @@ fn workers() -> bool {
                             unsafe {
                                 cpu_policy.select(
                                     windows_sys::Win32::System::Threading::GetCurrentThread(),
+                                    selection,
                                     background,
                                 );
                             }
@@ -2274,6 +2277,8 @@ const BOOSTABLE: usize = 64;
 /// handle's value can be reused for another object; a thread that left
 /// keeps a valid handle its priority calls fail on.
 static WORKER_HANDLES: [AtomicUsize; BOOSTABLE] = [const { AtomicUsize::new(0) }; BOOSTABLE];
+static WORKER_SELECTIONS: [larp_core::worker_cpu::Selection; BOOSTABLE] =
+    [const { larp_core::worker_cpu::Selection::new() }; BOOSTABLE];
 
 /// Boost state per worker in [`BOOSTED`]: unboosted, provisionally
 /// checking ownership under [`PRIORITY_LOCKS`], or raised to normal priority.
@@ -2476,7 +2481,7 @@ fn boost_maker(p: &Pending) {
             && unsafe {
                 use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
                 let handle = handle as windows_sys::Win32::Foundation::HANDLE;
-                pipeline_cpu_policy().select(handle, false);
+                pipeline_cpu_policy().select(handle, &WORKER_SELECTIONS[i], false);
                 SetThreadPriority(handle, THREAD_PRIORITY_NORMAL) != 0
             }
     });

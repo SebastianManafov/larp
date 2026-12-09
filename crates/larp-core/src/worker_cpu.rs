@@ -39,9 +39,31 @@ fn efficient_sets(sets: &[CpuSet], affinity: usize, defaults: &[u32]) -> Option<
     })
 }
 
+#[cfg(any(windows, test))]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// CPU-set state of a newly created worker, which starts with the process default.
+/// The caller serializes updates with any other changes to this worker.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub struct Selection(AtomicBool);
+
+#[cfg(any(windows, test))]
+impl Selection {
+    pub const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    fn update(&self, background: bool, apply: impl FnOnce() -> bool) {
+        if self.0.load(Ordering::Relaxed) != background && apply() {
+            self.0.store(background, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(windows)]
 mod windows {
-    use super::{CpuSet, efficient_sets, prefers_efficient};
+    use super::{CpuSet, Selection, efficient_sets, prefers_efficient};
     use std::sync::{
         OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -84,20 +106,24 @@ mod windows {
         /// # Safety
         /// Thread must be a live thread handle with permission to set CPU sets.
         /// Callers must own the thread's selection and serialize changes.
-        pub unsafe fn select(&self, thread: HANDLE, background: bool) {
+        pub unsafe fn select(&self, thread: HANDLE, selection: &Selection, background: bool) {
             let Some(ids) = self.0 else { return };
             let (ids, count) = if background {
                 (ids.as_ptr(), ids.len() as u32)
             } else {
                 (std::ptr::null(), 0)
             };
-            // SAFETY: the CPU-set IDs live for the call and the caller owns the handle.
-            if unsafe { SetThreadSelectedCpuSets(thread, ids, count) } == 0 {
+            selection.update(background, || {
+                // SAFETY: the CPU-set IDs live for the call and the caller owns the handle.
+                if unsafe { SetThreadSelectedCpuSets(thread, ids, count) } != 0 {
+                    return true;
+                }
                 static WARNED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
                 if !WARNED[usize::from(background)].swap(true, Ordering::Relaxed) {
                     tracing::warn!(background, error = %std::io::Error::last_os_error(), "worker CPU-set selection failed");
                 }
-            }
+                false
+            });
         }
     }
 
@@ -200,6 +226,18 @@ mod tests {
             efficiency,
             flags: 0,
         }
+    }
+
+    #[test]
+    fn selection_calls_windows_only_for_transitions_and_retries_failures() {
+        let selection = Selection::new();
+        selection.update(false, || panic!("new worker already uses default CPU sets"));
+        selection.update(true, || false);
+        selection.update(true, || true);
+        selection.update(true, || panic!("already selected efficient CPU sets"));
+        selection.update(false, || false);
+        selection.update(false, || true);
+        selection.update(false, || panic!("already restored default CPU sets"));
     }
 
     #[test]
