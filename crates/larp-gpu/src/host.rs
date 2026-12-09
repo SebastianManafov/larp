@@ -11535,7 +11535,7 @@ impl Host {
                         // (the title's watchdog after about 30 s)
                         // and nothing said which lists were on the card.
                         #[cfg(feature = "diagnostics")]
-                        if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
+                        if !wait_gpu_event(self.event, 5000, "a host submission") {
                             let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
                             tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                             for (n, run) in held.iter().enumerate() {
@@ -11554,7 +11554,7 @@ impl Host {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            wait_gpu_event(self.event, INFINITE, "a host submission");
                         }
                         stood(started);
                         working(true);
@@ -14198,6 +14198,36 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
+/// Decode only the outcomes allowed by a single-event wait. A failed
+/// Win32 wait says nothing about whether the GPU has finished the work.
+fn gpu_wait_signaled(result: windows::Win32::Foundation::WAIT_EVENT) -> Option<bool> {
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    match result {
+        WAIT_OBJECT_0 => Some(true),
+        WAIT_TIMEOUT => Some(false),
+        _ => None,
+    }
+}
+
+fn wait_gpu_event(event: HANDLE, timeout_ms: u32, what: &str) -> bool {
+    // SAFETY: callers supply a live layer-owned event.
+    let result = unsafe { WaitForSingleObject(event, timeout_ms) };
+    gpu_wait_signaled(result).unwrap_or_else(|| {
+        let error = std::io::Error::last_os_error();
+        fail(format_args!("{what} could not wait for the GPU event ({result:?}, {error})"))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_event_wait_failure_is_never_completion() {
+    use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    assert_eq!(gpu_wait_signaled(WAIT_OBJECT_0), Some(true));
+    assert_eq!(gpu_wait_signaled(WAIT_TIMEOUT), Some(false));
+    assert_eq!(gpu_wait_signaled(WAIT_FAILED), None);
+    assert_eq!(gpu_wait_signaled(WAIT_ABANDONED), None);
+}
+
 /// Diagnostics: the rest of a wait for the card that already took long, in
 /// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
 /// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
@@ -14206,8 +14236,7 @@ fn unfinished_flights() {
 #[cfg(feature = "diagnostics")]
 fn wait_long(event: HANDLE, what: &str) {
     loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if wait_gpu_event(event, 1000, what) {
             return;
         }
         // SAFETY: a plain query.
@@ -14230,8 +14259,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
     #[cfg(feature = "diagnostics")]
     {
         let started = std::time::Instant::now();
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if wait_gpu_event(event, 10_000, what) {
             return;
         }
         tracing::warn!(what, "card wait: not ended after 10 s");
@@ -14241,9 +14269,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        wait_gpu_event(event, INFINITE, what);
     }
 }
 
