@@ -145,9 +145,11 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    /// Bytes admitted since these figures were sampled.
+    placed_since: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed_since: 0 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -159,8 +161,11 @@ fn look() -> (Option<Figures>, u64) {
     let Some(host) = crate::host::host_if_initialized() else {
         return (None, 0);
     };
+    look_locked(host, &mut LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+fn look_locked(host: &crate::host::Host, l: &mut Look) -> (Option<Figures>, u64) {
     let frame = crate::frame::current();
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
@@ -171,7 +176,7 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed_since = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
@@ -236,7 +241,7 @@ pub fn texture_drop_status() -> String {
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    f.target().checked_sub(f.used).and_then(|room| room.checked_sub(grown)).is_some_and(|room| bytes <= room)
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -246,12 +251,31 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+    let Some(host) = crate::host::host_if_initialized() else { return true };
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (Some(f), _) = look_locked(host, &mut look) else { return true };
+    reserve_placement(&mut look.placed_since, f.budget / 10 * 8, f.used, bytes)
+}
+
+fn reserve_placement(placed: &mut u64, limit: u64, used: u64, bytes: u64) -> bool {
+    let room = limit.saturating_sub(used);
+    if used > limit || *placed > room || bytes > room - *placed {
+        return false;
     }
-    may
+    *placed += bytes;
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn placement_charges_each_request_to_the_current_budget() {
+    let mut placed = 0;
+    assert!(reserve_placement(&mut placed, 100, 60, 25));
+    assert!(!reserve_placement(&mut placed, 100, 60, 20));
+    assert!(reserve_placement(&mut placed, 100, 60, 15));
+    assert_eq!(placed, 40);
+    assert!(!reserve_placement(&mut placed, u64::MAX, 1, u64::MAX));
+    assert_eq!(placed, 40);
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -280,9 +304,6 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
