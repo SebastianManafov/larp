@@ -1345,7 +1345,7 @@ impl Presenting {
             return;
         }
         // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
+        let finished = crate::host::completed_fence(&self.fence);
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
             self.lists[place].zones.landed();
         }
@@ -1363,7 +1363,7 @@ impl Presenting {
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
         // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
+        let finished = crate::host::completed_fence(&self.fence);
         self.retiring.retain(|(value, _)| *value > finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
@@ -1523,7 +1523,10 @@ impl Presenting {
     fn wait(&self) {
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        while crate::host::completed_fence(&self.fence) < self.sent {
+            if Instant::now() >= until {
+                crate::host::fail(format_args!("frame-generation work did not finish before resize or teardown"));
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
     }
@@ -2489,7 +2492,7 @@ fn pacer() {
             && let Some((value, since)) = p.anchor
         {
             // SAFETY: our fence.
-            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let made = crate::host::completed_fence(&p.fence) >= value;
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);

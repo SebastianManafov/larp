@@ -7402,6 +7402,7 @@ fn relay_worker() {
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
                         wait_card(event, "the relay");
+                        confirm_fence(&host.fences[queue], target, "the relay");
                     })
                 };
                 if waited.is_err() {
@@ -8605,7 +8606,7 @@ impl Host {
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        if completed_fence(&self.copy_fence) >= value {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -9666,11 +9667,12 @@ impl Host {
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
                 graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
-                graphics.Signal(fence, sent)?;
+                graphics.Signal(fence, sent).unwrap_or_else(|e| fail(format_args!("a mip readback was submitted but its fence signal failed ({e})")));
                 self.card_sent(crate::queues::GRAPHICS);
-                fence.SetEventOnCompletion(sent, event)?;
+                fence.SetEventOnCompletion(sent, event).unwrap_or_else(|e| fail(format_args!("a mip readback was submitted but its event registration failed ({e})")));
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
                 wait_card(event, "a mip level read back");
+                confirm_fence(fence, sent, "a mip level read back");
                 Ok(())
             })()
         };
@@ -9827,6 +9829,7 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
                 wait_card(event, "the relay's fetch");
+                confirm_fence(&fence, sent, "the relay's fetch");
                 drop(waiting);
                 Ok(after)
             })()
@@ -10258,6 +10261,7 @@ impl Host {
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
                     wait_card(self.event, "a submission waited for at once");
+                    confirm_fence(&self.fences[crate::queues::GRAPHICS], value, "a submission waited for at once");
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -10312,7 +10316,7 @@ impl Host {
     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
+        if value <= waited[queue] || completed_fence(&self.fences[crate::queues::other(queue)]) >= value {
             return false;
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
@@ -10509,7 +10513,7 @@ impl Host {
             return false;
         }
         // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
+        let done = completed_fence(&self.fences[of]);
         latest > floor.max(done)
     }
 
@@ -10522,7 +10526,7 @@ impl Host {
         let latest = self.signalled[of].load(Ordering::Acquire);
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
+        let done = completed_fence(&self.fences[of]);
         let floor = floor.max(done);
         if latest <= floor {
             return None;
@@ -10644,7 +10648,7 @@ impl Host {
         }
         self.tiles_waited.store(value, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
+        if completed_fence(&self.tiles_fence) >= value {
             return;
         }
         // SAFETY: our queue and a fence of ours, at a value whose signal is
@@ -10771,7 +10775,7 @@ impl Host {
         };
         let Some((fence, value)) = mark else { return };
         // SAFETY: a plain query.
-        if unsafe { fence.GetCompletedValue() } >= value {
+        if completed_fence(&fence) >= value {
             return;
         }
         // SAFETY: our queue and the relay's fence, at a value whose signal
@@ -10875,7 +10879,9 @@ impl Host {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-            self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
+            self.queues[crate::queues::GRAPHICS].Signal(fence, value).unwrap_or_else(|e| {
+                fail(format_args!("a frame-generation list was submitted but its fence signal failed ({e})"))
+            });
         }
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())
@@ -11522,10 +11528,10 @@ impl Host {
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
+                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event).map(|()| value)
                 });
                 match waited {
-                    Ok(()) => {
+                    Ok(value) => {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
@@ -11556,6 +11562,7 @@ impl Host {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                             wait_gpu_event(self.event, INFINITE, "a host submission");
                         }
+                        confirm_fence(&self.fences[crate::queues::GRAPHICS], value, "a host submission");
                         stood(started);
                         working(true);
                     }
@@ -14196,6 +14203,32 @@ fn unfinished_flights() {
         return;
     }
     say_flights(&flights, "unfinished", 1, false);
+}
+
+fn valid_fence_value(value: u64) -> Option<u64> {
+    (value != u64::MAX).then_some(value)
+}
+
+/// Returns a fence value suitable for scheduling or resource reuse.
+pub(crate) fn completed_fence(fence: &ID3D12Fence) -> u64 {
+    // SAFETY: this is a live fence borrowed through its owning interface.
+    let value = unsafe { fence.GetCompletedValue() };
+    valid_fence_value(value).unwrap_or_else(|| fail(format_args!("the device stopped reporting fence completion")))
+}
+
+fn confirm_fence(fence: &ID3D12Fence, value: u64, what: &str) {
+    let completed = completed_fence(fence);
+    if completed < value {
+        fail(format_args!("{what} woke at fence {completed} before required completion {value}"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn device_removal_is_not_a_valid_completion_value() {
+    assert_eq!(valid_fence_value(0), Some(0));
+    assert_eq!(valid_fence_value(u64::MAX - 1), Some(u64::MAX - 1));
+    assert_eq!(valid_fence_value(u64::MAX), None);
 }
 
 /// Decode only the outcomes allowed by a single-event wait. A failed
