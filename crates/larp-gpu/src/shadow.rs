@@ -1408,56 +1408,66 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
 
     let n = now.len().min(was.len());
-    let now_ptr = now.as_ptr();
-    let was_ptr = was.as_ptr();
     let mut runs = Vec::new();
-    let mut i = 0;
-    while i < n {
-        // Skip equal bytes 32 at a time using AVX2 unaligned loads.
-        while i + 32 <= n {
-            // SAFETY: i + 32 <= n <= now.len(), was.len(), and _mm256_loadu_si256
-            // permits arbitrary byte alignment.
-            let eq = unsafe {
-                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
-                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+    let mut first = None;
+    let mut at = 0;
+    let mut skip = 0;
+    while n - at >= 32 {
+        // Uniform spans are common. After a mixed group, consume its
+        // masks once rather than rechecking overlapping four-vector groups.
+        if at >= skip && n - at >= 128 {
+            // SAFETY: all four unaligned pairs lie inside both slices.
+            let uniform = unsafe {
+                use std::arch::x86_64::{_mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256};
+                let mask = |i| {
+                    let a = _mm256_loadu_si256(now.as_ptr().add(i).cast::<__m256i>());
+                    let b = _mm256_loadu_si256(was.as_ptr().add(i).cast::<__m256i>());
+                    if first.is_some() { _mm256_cmpeq_epi8(a, b) } else { _mm256_xor_si256(a, b) }
+                };
+                let dirty = _mm256_or_si256(
+                    _mm256_or_si256(mask(at), mask(at + 32)),
+                    _mm256_or_si256(mask(at + 64), mask(at + 96)),
+                );
+                _mm256_testz_si256(dirty, dirty) != 0
             };
-            if eq == u32::MAX {
-                i += 32;
-            } else {
-                i += (!eq).trailing_zeros() as usize;
-                break;
+            if uniform {
+                at += 128;
+                continue;
             }
+            skip = at + 128;
         }
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
-        }
-        while i < n && now[i] == was[i] {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let first = i;
-        // Skip differing bytes 32 at a time using AVX2 unaligned loads.
-        while i + 32 <= n {
-            // SAFETY: i + 32 <= n <= now.len(), was.len().
-            let eq = unsafe {
-                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
-                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
-            };
-            if eq == 0 {
-                i += 32;
+        // SAFETY: both slices have at least 32 bytes left. Loads are unaligned.
+        let diff = unsafe {
+            let a = _mm256_loadu_si256(now.as_ptr().add(at).cast::<__m256i>());
+            let b = _mm256_loadu_si256(was.as_ptr().add(at).cast::<__m256i>());
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32)
+        };
+        // One comparison per chunk. A transition starts or ends a run;
+        // the low bit uses the last byte of the preceding chunk.
+        let mut edges = diff ^ ((diff << 1) | u32::from(first.is_some()));
+        while edges != 0 {
+            let offset = at + edges.trailing_zeros() as usize;
+            if let Some(start) = first.take() {
+                runs.push((start, offset - start));
             } else {
-                i += eq.trailing_zeros() as usize;
-                break;
+                first = Some(offset);
             }
+            edges &= edges - 1;
         }
-        while i < n && now[i] != was[i] {
-            i += 1;
+        at += 32;
+    }
+    for i in at..n {
+        match (now[i] != was[i], first) {
+            (true, None) => first = Some(i),
+            (false, Some(start)) => {
+                runs.push((start, i - start));
+                first = None;
+            }
+            _ => {}
         }
-        runs.push((first, i - first));
+    }
+    if let Some(start) = first {
+        runs.push((start, n - start));
     }
     runs
 }
@@ -5078,6 +5088,23 @@ mod tests {
         // An ask that crosses the window's end takes the next one too,
         // under a key of its own.
         assert_eq!(window_of(0x403f_ff00, 0x4040_0001, WINDOW), (0x4000_0000, 2 * WINDOW));
+    }
+
+    #[test]
+    fn dirty_runs_span_vector_groups_and_unaligned_tails() {
+        let baseline = [0u8; 552];
+        for offset in 0..32 {
+            for len in [127, 128, 129, 255, 256, 257, 513] {
+                let mut changed = baseline;
+                changed[offset + 31..offset + len].fill(1);
+                if len > 128 {
+                    changed[offset + 128] = 0;
+                }
+                let a = &baseline[offset..offset + len];
+                let b = &changed[offset..offset + len];
+                assert_eq!(changed_runs(a, b), changed_runs_scalar(a, b));
+            }
+        }
     }
 
     #[test]
