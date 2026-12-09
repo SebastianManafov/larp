@@ -355,6 +355,24 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
         .then(|| (host + (apu - start) as usize) as *mut u8)
 }
 
+/// Sets a completion word only if the entire aligned write fits in a
+/// live allocation. Hold the heap lock through the write to exclude
+/// `heap_free`, which removes the allocation under the same lock.
+fn notify_completion(apu: u32) -> Option<()> {
+    let heap = lock(&HEAP);
+    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
+    let offset = (apu - start) as usize;
+    if !offset.is_multiple_of(align_of::<u32>())
+        || !heap_range_fits(heap.blocks.get(&host)?.size, offset, size_of::<u32>())
+    {
+        return None;
+    }
+    // SAFETY: the aligned four-byte write lies in the live allocation
+    // and the title expects a volatile notification word.
+    unsafe { ((host + offset) as *mut u32).write_volatile(1) };
+    Some(())
+}
+
 fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
     offset.checked_add(len).is_some_and(|end| end <= size)
 }
@@ -1518,11 +1536,8 @@ extern "system" fn submit(
         done[12..].copy_from_slice(&state.frame().to_le_bytes());
         state.post(COMMAND_COMPLETED, &done);
     }
-    if notification != 0
-        && let Some(word) = heap_unmap(notification)
-    {
-        // SAFETY: a u32 in a heap block, which the title reads as volatile.
-        unsafe { word.cast::<u32>().write_volatile(1) };
+    if notification != 0 {
+        let _ = notify_completion(notification);
     }
     S_OK
 }
@@ -1645,6 +1660,20 @@ mod tests {
         ApuFree(ptr);
         assert_eq!(ApuMapVirtualAddress(ptr), 0);
         assert_eq!(ApuAlloc(&mut ptr, &mut apu, 0x100, 6, 1), E_INVALIDARG);
+    }
+
+    #[test]
+    fn completion_word_requires_alignment_and_a_complete_live_range() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 9, 4, 1), S_OK);
+        assert_eq!(notify_completion(apu + 1), None);
+        assert_eq!(notify_completion(apu + 8), None);
+        assert_eq!(notify_completion(apu + 4), Some(()));
+        // SAFETY: the allocation remains live for this read.
+        assert_eq!(unsafe { ptr.cast::<u32>().add(1).read() }, 1);
+        ApuFree(ptr);
+        assert_eq!(notify_completion(apu + 4), None);
     }
 
     /// The context arrays and the heap exist once per process: tests that
