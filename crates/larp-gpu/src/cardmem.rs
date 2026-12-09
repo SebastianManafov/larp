@@ -28,7 +28,7 @@
 //! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
 //!   free space of the layer's heaps);
 //! - what can be placed in the PC's memory instead is placed there
-//!   ([`may_place`], asked when a copy is made);
+//!   ([`reserve_shadow`], asked when a copy is made);
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
@@ -147,9 +147,10 @@ struct Look {
     heaps: u64,
     /// Bytes admitted since these figures were sampled.
     placed_since: u64,
+    pending_placement: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed_since: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed_since: 0, pending_placement: 0 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -250,11 +251,71 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
-pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(host) = crate::host::host_if_initialized() else { return true };
+pub(crate) fn reserve_shadow(bytes: u64) -> Option<ShadowReservation> {
+    let Some(host) = crate::host::host_if_initialized() else { return Some(ShadowReservation(0)) };
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (Some(f), _) = look_locked(host, &mut look) else { return true };
-    reserve_placement(&mut look.placed_since, f.budget / 10 * 8, f.used, bytes)
+    let (figures, _) = look_locked(host, &mut look);
+    let limit = figures.map(|f| (f.budget / 10 * 8, f.used));
+    charge_shadow(&mut look, limit, bytes).then(|| ShadowReservation(bytes))
+}
+
+fn charge_shadow(look: &mut Look, limit: Option<(u64, u64)>, bytes: u64) -> bool {
+    if let Some((limit, used)) = limit {
+        let Some(mut placed) = look.placed_since.checked_add(look.pending_placement) else { return false };
+        if !reserve_placement(&mut placed, limit, used, bytes) {
+            return false;
+        }
+    }
+    let Some(pending) = look.pending_placement.checked_add(bytes) else { return false };
+    look.pending_placement = pending;
+    true
+}
+
+fn finish_shadow(look: &mut Look, bytes: u64, allocated: bool) {
+    look.pending_placement -= bytes;
+    if allocated {
+        look.placed_since = look.placed_since.saturating_add(bytes);
+    }
+}
+
+/// A pending allocation stays charged across sample refreshes. An allocation
+/// that raced a WDDM sample may be counted twice until the next sample.
+#[must_use]
+pub(crate) struct ShadowReservation(u64);
+
+impl ShadowReservation {
+    pub(crate) fn commit(mut self) {
+        let bytes = std::mem::take(&mut self.0);
+        if bytes != 0 {
+            finish_shadow(&mut LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner), bytes, true);
+        }
+    }
+}
+
+impl Drop for ShadowReservation {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            finish_shadow(&mut LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner), self.0, false);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pending_shadow_reservations_survive_sampling_and_rollback_only_their_own_charge() {
+    let mut look = Look { frame: 0, at: None, figures: None, heaps: 0, placed_since: 0, pending_placement: 0 };
+    assert!(charge_shadow(&mut look, Some((100, 60)), 20));
+    assert!(charge_shadow(&mut look, Some((100, 60)), 20));
+    assert!(!charge_shadow(&mut look, Some((100, 60)), 1));
+    finish_shadow(&mut look, 20, true);
+    look.placed_since = 0; // A fresh WDDM sample accounts for finished allocations.
+    assert!(!charge_shadow(&mut look, Some((100, 80)), 1));
+    assert!(charge_shadow(&mut look, None, 10));
+    finish_shadow(&mut look, 20, false);
+    assert!(charge_shadow(&mut look, Some((100, 80)), 10));
+    finish_shadow(&mut look, 10, true);
+    finish_shadow(&mut look, 10, false);
+    assert_eq!((look.pending_placement, look.placed_since), (0, 10));
 }
 
 fn reserve_placement(placed: &mut u64, limit: u64, used: u64, bytes: u64) -> bool {
