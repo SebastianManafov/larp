@@ -35,7 +35,7 @@ Push-Location -LiteralPath $root
 try {
     $cpuList = & rustc --print target-cpus --target $target
     Assert-NativeSuccess 'Rust target CPU query'
-    if (!($cpuList -match '^\s+alderlake(?:\s|$)') {
+    if (!(@($cpuList) -match '^\s+alderlake(?:\s|$)')) {
         throw 'The selected Rust toolchain does not report alderlake support.'
     }
 
