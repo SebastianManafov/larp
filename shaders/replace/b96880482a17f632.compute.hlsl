@@ -116,8 +116,15 @@ uint3 triangle_indices(uint w0, uint tri)
     // 0x328-0x600: a packed buffer: a header, a dword per triangle (its group and three 7-bit
     // offsets), per group a base, and 16-bit indices.
     ByteAddressBuffer b = srv_nu(s);
+#ifdef LARP_PACKED_INDEX_HEADER_REUSE
+    // Both reads target the same immutable packed index header. Reuse
+    // the first component of the two-dword read for the triangle lookup.
+    uint2 h0 = b.Load2(at(s, 0u));
+    uint e = b.Load(at(s, (((h0.x << 4u) & 0x1ffff0u) | 12u) + (tri << 2u)));
+#else
     uint e = b.Load(at(s, (((b.Load(at(s, 0u)) << 4u) & 0x1ffff0u) | 12u) + (tri << 2u)));
     uint2 h0 = b.Load2(at(s, 0u));
+#endif
     uint2 h1 = b.Load2(at(s, ((e >> 17u) & 0x7ff0u) + 12u));
     uint base = (((h0.x << 4u) & 0x1ffff0u) | 12u) + (h0.y << 2u) + ((((h1.x << 2u) & 0x10000u) | (h1.y & 0xffffu)) << 1u);
     uint3 off = base + uint3((e << 1u) & 0xfeu, (e >> 6u) & 0xfeu, (e >> 13u) & 0xfeu);
