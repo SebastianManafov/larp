@@ -1780,15 +1780,20 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
 fn run_with_frame_budget(
-    spent_lock: &Mutex<(u64, Duration)>,
+    spent_lock: &Mutex<(Option<u64>, Duration)>,
     budget: Duration,
     frame: u64,
     f: impl FnOnce(Duration),
 ) {
     let left = {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
+        // An older recording thread may reach this after the next frame
+        // has already reserved its wait. Never move the budget backwards.
+        if spent.0.is_some_and(|newest| frame < newest) {
+            return;
+        }
+        if spent.0 != Some(frame) {
+            *spent = (Some(frame), Duration::ZERO);
         }
         let left = budget.saturating_sub(spent.1);
         spent.1 += left;
@@ -1805,7 +1810,7 @@ fn run_with_frame_budget(
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
+        if spent.0 == Some(frame) {
             spent.1 = spent.1.saturating_sub(left - waited);
         }
     }
@@ -1817,7 +1822,7 @@ fn wait(p: &Pending, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
-    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    static SPENT: Mutex<(Option<u64>, Duration)> = Mutex::new((None, Duration::ZERO));
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
@@ -1833,7 +1838,7 @@ fn wait(p: &Pending, frame: u64) {
 /// worker to finish `p`, never calling `make_here()` on the title thread.
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
-    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    static SPENT: Mutex<(Option<u64>, Duration)> = Mutex::new((None, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
         until_made(p, left);
     });
@@ -3022,11 +3027,23 @@ mod tests {
     }
 
     #[test]
+    fn stale_recording_thread_cannot_reopen_a_newer_frames_budget() {
+        let spent = Mutex::new((None, Duration::ZERO));
+        let budget = Duration::from_millis(8);
+        run_with_frame_budget(&spent, budget, 11, |left| {
+            assert_eq!(left, budget);
+            run_with_frame_budget(&spent, budget, 10, |_| panic!("older frame got a budget"));
+            run_with_frame_budget(&spent, budget, 11, |_| panic!("newer frame got a second budget"));
+        });
+        run_with_frame_budget(&spent, budget, 12, |left| assert_eq!(left, budget));
+    }
+
+    #[test]
     fn blocked_time_counts_the_whole_wait_past_the_frame_budget() {
         // A title thread making a pipeline itself does not stop at `left`:
         // the counter keeps the compile past the budget, which the clamped
         // value used for the give-back would drop.
-        static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+        static SPENT: Mutex<(Option<u64>, Duration)> = Mutex::new((None, Duration::ZERO));
         let before = BLOCKED_US.load(Ordering::Relaxed);
         run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, |left| {
             assert!(left <= Duration::from_millis(2));
