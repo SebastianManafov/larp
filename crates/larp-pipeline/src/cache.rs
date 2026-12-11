@@ -132,7 +132,8 @@ impl Cache {
                 Err(e) => return Err(e.into()),
             }
         };
-        let written = file.write_all(&output);
+        // Flush the completed temporary file before publishing its name.
+        let written = file.write_all(&output).and_then(|()| file.sync_all());
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
