@@ -774,6 +774,20 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
     landed_on(queue, &list.zones, sent);
 }
 
+/// Timestamp ticks from one queue and one completed resolve must be ordered.
+fn valid_readback(ticks: &[u64]) -> bool {
+    match (ticks.first(), ticks.last()) {
+        (Some(&first), Some(&last)) => {
+            (first != 0 || last != 0) && last != u64::MAX
+                && ticks.windows(2).all(|pair| pair[0] <= pair[1])
+        }
+        _ => false,
+    }
+}
+
+/// Invalid resolved timestamp sequences since the last timing report.
+static INVALID_READBACKS: AtomicU64 = AtomicU64::new(0);
+
 /// [`landed`] for a list whose marks are `zones`.
 fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let m = zones.marks();
@@ -783,6 +797,12 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    if !valid_readback(t) {
+        if times() {
+            INVALID_READBACKS.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
@@ -1079,6 +1099,10 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    let invalid = INVALID_READBACKS.swap(0, Ordering::Relaxed);
+    if invalid != 0 {
+        tracing::warn!(invalid_readbacks = invalid, "card timing: discarded invalid timestamp readbacks; window is incomplete");
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -1339,8 +1363,17 @@ mod owner_landed_tests {
 
 #[cfg(test)]
 mod detail_tests {
-    use super::Detail;
+    use super::{Detail, valid_readback};
     use std::ffi::OsStr;
+
+    #[test]
+    fn resolved_ticks_can_tie_but_must_be_ordered_and_initialized() {
+        assert!(valid_readback(&[0, 3, 3, 7]));
+        assert!(valid_readback(&[19, 19]));
+        for ticks in [&[][..], &[0, 0], &[20, 19, 21], &[20, u64::MAX], &[u64::MAX, 20]] {
+            assert!(!valid_readback(ticks), "{ticks:?}");
+        }
+    }
 
     #[test]
     fn coarse_timing_selects_the_smaller_mark_budget() {
