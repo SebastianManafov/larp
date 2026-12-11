@@ -63,10 +63,14 @@
 //! NVIDIA driver. What the copy queue costs the host queues is in the time
 //! their submissions stand behind a wait for it ([`behind`]).
 //!
+//! With `LARP_CARD_TIMES=coarse`, draws are grouped by target and
+//! title phase. Dispatches retain program names. Coarse mode uses the
+//! profiler's smaller mark limit and skips read-back cost probes.
+//!
 //! The sums (`LARP_CARD_TIMES`, [`times`]): each stretch between two
 //! timestamps is added to its mark's name when the list lands, by queue, and
 //! the frame line is followed by the heaviest forty. Dispatches go under
-//! their program, and with the sums on so do draws, under their pipeline's
+//! their program, and with full timing on so do draws, under their pipeline's
 //! programs (not their set of targets, the profiler's coarser zones): a
 //! timestamp wherever the draws change pipeline. Under vkd3d-proton that
 //! does not end its render pass: a timestamp whose index the list has not
@@ -120,12 +124,41 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// hold otherwise.
 pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
-/// Whether the card's time is summed by what ran (`LARP_CARD_TIMES` on, in
-/// the switch words of `larp_core::switch`: `set LARP_CARD_TIMES=0 && ...`
-/// stores `"0 "`, which is off).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    Off,
+    Coarse,
+    Pipeline,
+}
+
+impl Detail {
+    fn from_switch(value: Option<&std::ffi::OsStr>, enabled: impl FnOnce() -> bool) -> Self {
+        if value.and_then(std::ffi::OsStr::to_str).is_some_and(|s| s.trim().eq_ignore_ascii_case("coarse")) {
+            Self::Coarse
+        } else if enabled() {
+            Self::Pipeline
+        } else {
+            Self::Off
+        }
+    }
+
+    fn mark_limit(self) -> usize {
+        if self == Self::Pipeline { 4095 } else { 255 }
+    }
+}
+
+#[inline]
+fn detail() -> Detail {
+    static DETAIL: OnceLock<Detail> = OnceLock::new();
+    *DETAIL.get_or_init(|| {
+        let value = std::env::var_os("LARP_CARD_TIMES");
+        Detail::from_switch(value.as_deref(), || larp_core::switch::on("LARP_CARD_TIMES"))
+    })
+}
+
+/// Whether the card's time is summed by what ran.
 pub(crate) fn times() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_TIMES"))
+    detail() != Detail::Off
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -134,16 +167,15 @@ fn on() -> bool {
     larp_tracy::ON || times()
 }
 
-/// Whether a draw is marked by its pipeline and not by its targets.
+/// Coarse timing groups draws by target and scope. Dispatches keep their
+/// program names in both modes.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    detail() == Detail::Pipeline
 }
 
-/// Marks a list keeps: one timestamp each and one at the close. By
-/// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    detail().mark_limit()
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -254,7 +286,7 @@ fn stamps(count: u32) -> Option<Stamps> {
     let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: u64::from(count) * 8 * 2,
+        Width: u64::from(count) * 8 * if draws_by_pipeline() { 2 } else { 1 },
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -355,7 +387,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
-    let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
+    let probed = draws_by_pipeline() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
     // SAFETY: an open list, its own heap and read-back buffer.
     unsafe {
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -1302,5 +1334,28 @@ mod owner_landed_tests {
         for name in [REFUSED, UNSENT, UNLANDED] {
             assert!(summed(name).is_none(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod detail_tests {
+    use super::Detail;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn coarse_timing_selects_the_smaller_mark_budget() {
+        let coarse = Detail::from_switch(Some(OsStr::new(" CoArSe ")), || panic!("coarse is a recognized mode"));
+        assert!(coarse == Detail::Coarse);
+        assert_eq!(coarse.mark_limit(), 255);
+    }
+
+    #[test]
+    fn existing_switch_decisions_keep_their_mark_budgets() {
+        let full = Detail::from_switch(Some(OsStr::new("1")), || true);
+        let off = Detail::from_switch(None, || false);
+        assert!(full == Detail::Pipeline);
+        assert!(off == Detail::Off);
+        assert_eq!(full.mark_limit(), 4095);
+        assert_eq!(off.mark_limit(), 255);
     }
 }
