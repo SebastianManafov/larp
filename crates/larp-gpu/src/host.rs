@@ -579,6 +579,7 @@ pub(crate) struct CopyUp {
 /// touch joined.
 /// Borrowed equivalent of [`CopyUp`] so callers can submit without cloning
 /// `ID3D12Resource` COM pointers per copy.
+#[derive(Clone, Copy)]
 pub(crate) struct CopyRef<'a> {
     pub(crate) class: CopyClass,
     pub(crate) to: &'a ID3D12Resource,
@@ -621,19 +622,6 @@ impl Spans {
 }
 
 mod copy_stream;
-
-/// The copies `copies` in the order they were taken, as the copy
-/// queue's runs: indices into `copies`, in order. The same bytes are the
-/// same offsets of the same buffer (the destinations are buffers of their
-/// own: no two alias). A copy all of whose bytes later copies write is left
-/// out (those hold later bytes); a copy that writes a byte an earlier copy
-/// of the run writes begins the next run, which the queue runs after it.
-fn copy_runs(copies: &[CopyRef<'_>]) -> Vec<Vec<usize>> {
-    copy_runs_core(copies.len(), |i| {
-        let c = &copies[i];
-        (c.to.as_raw() as usize, c.at, c.len)
-    })
-}
 
 #[derive(Default)]
 struct GenSpans {
@@ -8493,7 +8481,7 @@ impl Host {
 
     /// Ahead of submission `number`'s lists, under the submission lock:
     /// `copies` go to the copy queue in the order given, which is the order
-    /// their bytes were taken ([`copy_runs`]: a copy all of whose bytes
+    /// their bytes were taken ([`copy_runs_core`]: a copy all of whose bytes
     /// later ones write is left out; each run is a list of its own and an
     /// `ExecuteCommandLists` call of its own, in order, its copies writing no
     /// byte another copy of the run writes; a byte two runs write is written
@@ -8505,42 +8493,40 @@ impl Host {
     /// and write (the upload buffers and the destinations) is the caller's
     /// to keep until then.
     pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) {
-        if copies.is_empty() {
-            return;
-        }
-        let refs: Vec<CopyRef<'_>> = copies
-            .iter()
-            .map(|c| CopyRef {
-                class: c.class,
-                to: &c.to,
-                from: &c.from,
-                offset: c.offset,
-                at: c.at,
-                len: c.len,
-            })
-            .collect();
-        self.copy_send_refs(number, &refs);
+        self.copy_send_by(number, copies.len(), |i| {
+            let c = &copies[i];
+            CopyRef { class: c.class, to: &c.to, from: &c.from, offset: c.offset, at: c.at, len: c.len }
+        });
     }
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
+        self.copy_send_by(number, copies.len(), |i| copies[i]);
+    }
+
+    fn copy_send_by<'a>(&self, number: u64, len: usize, copy_at: impl Fn(usize) -> CopyRef<'a>) {
         let _zone = larp_tracy::zone!("copy_send");
-        crate::record_stats::requested(copies.len());
-        if copies.is_empty() {
+        crate::record_stats::requested(len);
+        if len == 0 {
             return;
         }
         let opt = crate::perf_flags::opt_copy_batch();
-        let info = |i: usize| {
-            let c = &copies[i];
+        let info = |i| {
+            let c = copy_at(i);
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let mut runs = copy_stream::prepare(len, info, || {
+            copy_runs_core(len, |i| {
+                let c = copy_at(i);
+                (c.to.as_raw() as usize, c.at, c.len)
+            })
+        });
         let count = runs.len();
         if count == 0 {
             return;
         }
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
             runs.emit(k, info, opt, |i, len| {
-                let c = &copies[i];
+                let c = copy_at(i);
                 // SAFETY: the list is open and the caller keeps both buffers alive.
                 // Emission joins only contiguous ranges in the same pair of buffers.
                 unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
