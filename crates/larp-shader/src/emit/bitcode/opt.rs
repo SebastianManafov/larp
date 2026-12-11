@@ -784,7 +784,7 @@ impl Module {
                 }
                 // Fuse adjacent constant masks, even when the inner value
                 // has other users. Only the outer use changes.
-                if matches!(op, Bin::Or | Bin::Xor) {
+                if matches!(op, Bin::And | Bin::Or | Bin::Xor) {
                     let variable = ka.map(|n| (b, n)).or_else(|| kb.map(|n| (a, n)));
                     if let Some((V::Inst(inner), outer)) = variable
                         && let Op::Bin(inner_op, x, y) = self.insts[inner as usize].op
@@ -793,16 +793,25 @@ impl Module {
                             .or_else(|| self.int_k(y).map(|(_, n)| (x, n)))
                     {
                         let combined = match op {
+                            Bin::And => inner & outer,
                             Bin::Or => inner | outer,
                             _ => inner ^ outer,
                         };
-                        if combined == 0 {
-                            return Some(base);
+                        if op == Bin::And {
+                            // Only fold disjoint masks. Keeping nonzero nested
+                            // masks retains the explicit wave-lane restriction.
+                            if combined == 0 {
+                                return Some(self.k(ty, bits, 0));
+                            }
+                        } else {
+                            if combined == 0 {
+                                return Some(base);
+                            }
+                            let constant = self.k(ty, bits, combined);
+                            self.insts[i as usize].op = Op::Bin(op, base, constant);
+                            *changed = true;
+                            return None;
                         }
-                        let constant = self.k(ty, bits, combined);
-                        self.insts[i as usize].op = Op::Bin(op, base, constant);
-                        *changed = true;
-                        return None;
                     }
                 }
                 match (op, ka, kb) {
@@ -2707,6 +2716,32 @@ mod tests {
         assert_eq!(rhs(r, Bin::And), 0x7fff_ffff);
         assert_eq!(rhs(unchanged, Bin::UDiv), 3);
         assert!(!k.m.blocks[k.b].body.contains(&match first { V::Inst(i) => i, _ => unreachable!() }));
+    }
+
+    #[test]
+    fn fold_disjoint_constant_masks_with_shared_inner_value() {
+        let mut k = kit();
+        let zero = k.m.i32(0);
+        let x = k.m.call(k.b, k.reads, vec![zero, zero]);
+        let a = k.m.i32(0xff00ff);
+        let b = k.m.i32(0xff00);
+        let c = k.m.i32(0xff0000);
+        let inner = k.m.bin(k.b, Bin::And, a, x);
+        let disjoint = k.m.bin(k.b, Bin::And, inner, b);
+        let subset = k.m.bin(k.b, Bin::And, c, inner);
+        k.m.call(k.b, k.writes, vec![disjoint, subset]);
+        k.m.call(k.b, k.writes, vec![inner, x]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(ALL);
+
+        let writes = stores(&k.m, k.b);
+        assert_eq!(k.m.int_k(writes[0][0]).unwrap().1, 0);
+        let V::Inst(i) = writes[0][1] else { panic!("expected masked input") };
+        let Op::Bin(Bin::And, base, mask) = k.m.insts[i as usize].op else { panic!("expected AND") };
+        let (base, mask) = if base == inner { (base, mask) } else { (mask, base) };
+        assert_eq!(base, inner);
+        assert_eq!(k.m.int_k(mask).unwrap().1, 0xff0000);
+        assert_eq!(writes[1], [inner, x]);
     }
 
     #[test]
