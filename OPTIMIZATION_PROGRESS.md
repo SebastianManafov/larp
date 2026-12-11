@@ -200,7 +200,7 @@ already includes the latest official Windows NVIDIA release, `v1.3.1-rc.4`
 The fork's documentation and main branches were also inspected. The local
 RC3 installation and its separate source checkout were kept intact.
 Development main at `e2123dc75c32af4c8ecf2e87f56f3d5c790072e0` gave 21
-conflicted paths in a trial merge, including DSFG/Streamline, scheduling,
+conflicted paths in a trial merge, including Streamline, scheduling,
 manifest identity and shader lowering. The release-integrated fork remains
 the baseline. The BCPack backport brought its prerequisite validation
 changes rather than resolving conflicted decoder hunks by eye.
@@ -219,7 +219,7 @@ The Windows SDK compiled both default and packed-header variants of
 `b96880482a17f632.compute.hlsl`. Neither HLSL variant was dispatched.
 Windows Application Control stopped local Cargo-generated build scripts
 with error 4551. A direct Node guardrail run lacked its Ruby prerequisite.
-The branch workflow is the native build and test path. No game, GPU stress
+The fork reported Actions enabled but exposed no registered workflows or runs after the push. Native Windows tests and the release build therefore remain unverified. No game, GPU stress
 test or settings change was performed.
 
 ### Remaining implementation gates

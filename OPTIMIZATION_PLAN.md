@@ -31,7 +31,7 @@ The repository inventory covered the application and all workspace crates, shade
 - **Verified in code.** `crates/larp-game/src/settings.rs:298` writes `frame_rate` into a title field used for its requested frame interval and minimum clock step. `apps/larp/src/hooks.rs:2353` (`settings`) requires a recognized title build and a successful hook. `crates/larp-hle/src/settings.rs:1073` logs a changed cap. `crates/larp-gpu/src/host.rs:17173` (`Host::present`) calls `Present(0, present_flags())` at line 17423. `present_flags` at line 14620 gates tearing. These are separate timing mechanisms.
 - Start with `LARP_FRAME_RATE=30`, Series X, a fixed output resolution and Frame Generation off in F10. Check hook installation, actual presented and displayed cadence, and simulation behavior. Use VRR only if the panel/driver delivers stable cadence at 30 Hz or via low-framerate compensation. Compare fixed 60 Hz and a working VRR configuration where available. Keep compositor/present mode, refresh rate and tearing identical within each other experiment. Avoid stacked limiters in baseline runs. A driver cap is a separate control if the title hook fails or display cadence remains uneven.
 - A/B default Reflex with `LARP_REFLEX_SLEEP=0` first. `apps/larp/src/hooks.rs:1273` calls the tick hook, and `crates/larp-gpu/src/reflex.rs:387` (`tick_begin`) can sleep before simulation and still emit markers with sleep disabled. Compare overlap, displayed intervals, latency and energy. Retain the setting only if the full route improves. Consider a frame-latency waitable swap chain only if traces show excess queue depth or uneven issuance. Place the wait at frame admission outside submission locks, preserve resize and teardown behavior, and use one blocking pacing authority. This is a new off-by-default presenter experiment with higher risk than the existing cap.
-- Once the cap is verified, compare the stock GPU power limit with small downward steps using the supported card controls. Screen each step in the heaviest scene, then soak the best candidate. Hold fan policy constant during power comparisons. Restore stock settings after each block. Benchmark aggressive fan or voltage changes separately, if at all, since they change the thermal or stability baseline.
+- Once the cap is verified and the cooling issue is resolved, hold all hardware limits, clocks and cooling settings constant. Compare energy per genuinely rendered frame between renderer variants at the same image quality.
 
 ### B. Keep instrumentation and warm-cache identity comparable
 
@@ -122,3 +122,32 @@ Checked upstream issue and PR metadata and both grouped backlogs on 9 December 2
 A later implementation should use existing switches for the first experiments. For new algorithms use separate default-off controls in experimental builds, log the effective settings once, and prefer a baseline build or a single switch reset for rollback. Remove experimental controls or propose promotion after results, in line with `AGENTS.md`. Keep graphics settings, persistent saves, and driver profiles independent of code rollback. For failures save the first relevant HRESULT, queue/fence and timing context, the exact build and settings, and a separate DRED run for device removal when reproducible. Keep crash app attribution separate from the performance measurement.
 
 No Windows executable, title run, hardware capture, benchmark or image comparison was performed for this report.
+
+## Windows campaign follow-up
+
+Use the RC4 NVIDIA release already merged into the optimization branch as
+the rendered baseline. Following development main wholesale would re-open
+conflicts in queue instrumentation, pipeline waits, upscaling and shader
+semantics. Track the newer upstream fixes by subsystem and backport only
+after their prerequisites and campaign invariants are reviewed.
+
+First compare the committed decoder, mask fold and copy bookkeeping against
+the recovered tip at the same output, rendering settings and native 30 FPS
+cap. Test the F10 decoded asset cache separately with Off, 256 MiB and 1 GiB.
+The 8 GiB setting is a ceiling for investigation, with headroom enforcement.
+Use the same route, cold and warm cache conditions, and alternating arm order.
+Record real and displayed timing, complete GPU-active sample coverage, bytes
+transferred, cache hits, process memory, package and board power, and
+independently verified hotspot temperature. Keep FG and the diagnostic
+timings off on primary runs. Only after cooling has been checked and a native
+Windows build is verified, use a short monitored validation before sustained
+play.
+
+Next gate dynamic scaling, draw/dispatch elimination, VRS, additional async
+compute, acceleration structure reuse and temporal reuse on actual traces of
+the affected passes and explicit lifetime proofs. Avoid global affinity,
+arbitrary render-pass removal, frame-generation pacing changes and CPU
+offload that needs synchronous readbacks. Prioritize a specific expensive
+pass or deadline rather than a global policy change. Keep geometry, texture
+quality, transparency, motion vectors and UI behavior in the visual checks
+at both 1080p and 1440p.
