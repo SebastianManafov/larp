@@ -135,6 +135,8 @@
         "look.start.ds_trigger_strength.label": "Intensidade dos gatilhos DualSense",
         "look.start.ds_triggers.about": "Envia os efeitos e a vibração dos gatilhos do jogo para um DualSense.",
         "look.start.ds_triggers.label": "Gatilhos adaptáveis do DualSense",
+        "look.start.dstorage_ram_cache.about": "Mantém na RAM os dados decodificados e validados do DirectStorage. A pressão de memória reduz o limite. Requer reiniciar.",
+        "look.start.dstorage_ram_cache.label": "Cache em RAM de recursos decodificados",
         "look.start.fg_backend.about": "Quem apresenta e dá o ritmo aos quadros gerados pelo DLSS: o ritmo próprio do larp ou o NVIDIA Streamline (tempos de quadro mais estáveis). O Streamline precisa de suas DLLs (sl.interposer.dll e seus plugins) em uma pasta streamline ao lado do larp.exe ou onde LARP_STREAMLINE_DIR indicar. Aplicado na próxima inicialização.",
         "look.start.fg_backend.label": "Ritmo da geração de quadros",
         "look.start.fixed": "Definido pelo ambiente ou pela linha de comando: não é alterado aqui.",

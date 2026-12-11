@@ -35,7 +35,10 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::Instant;
+
+mod ram;
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 
@@ -135,6 +138,7 @@ impl Hasher for KeyHasher {
 type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
 
 struct Store {
+    ram: Option<Mutex<ram::Cache<Key, Loc>>>,
     data: PathBuf,
     cap: u64,
     /// By the exact 48-byte request key: where the entry's data record is.
@@ -146,6 +150,7 @@ struct Store {
 impl Store {
     fn new(dir: &Path, cap: u64) -> Self {
         Self {
+            ram: None,
             data: dir.join("data.bin"),
             cap,
             index: RwLock::new(IndexMap::default()),
@@ -215,9 +220,11 @@ fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
 
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
-pub(crate) fn open(dir: PathBuf) {
+pub(crate) fn open(dir: PathBuf, ram_mib: Option<&str>) {
     let cap = parse_cap_bytes(std::env::var("LARP_DSTORAGE_CACHE_GB").ok().as_deref());
-    let store = Store::new(&dir, cap);
+    let mut store = Store::new(&dir, cap);
+    let override_mib = std::env::var("LARP_DSTORAGE_RAM_CACHE_MB").ok();
+    store.ram = ram::capacity(override_mib.as_deref().or(ram_mib)).map(|limit| Mutex::new(ram::Cache::new(limit)));
     if STORE.set(store).is_err() {
         return;
     }
@@ -694,6 +701,7 @@ thread_local! {
 /// A stored result read back: the thread-local scratch buffer returned on
 /// drop, and the slice of decoded bytes inside it.
 pub(crate) struct Stored {
+    cached: Option<Arc<[u8]>>,
     record: Vec<u8>,
     start: usize,
     end: usize,
@@ -701,7 +709,7 @@ pub(crate) struct Stored {
 
 impl Stored {
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.record[self.start..self.end]
+        self.cached.as_deref().unwrap_or(&self.record[self.start..self.end])
     }
 }
 
@@ -751,8 +759,27 @@ impl Wanted<'_> {
             MISSES.fetch_add(1, Relaxed);
             return None;
         };
+        if let Some(ram) = &store.ram {
+            let mut ram = ram.lock().unwrap_or_else(|e| e.into_inner());
+            ram.refresh(Instant::now(), memory_room);
+            if let Some(bytes) = ram.get(self.key, loc, &self.file.path) {
+                HITS.fetch_add(1, Relaxed);
+                HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+                return Some(Stored { cached: Some(bytes), record: Vec::new(), start: 0, end: 0 });
+            }
+        }
         match self.read(store, loc) {
             Ok(stored) => {
+                if let Some(ram) = &store.ram {
+                    // Reuse only data that passed the disk store's existing CRC
+                    // and exact path checks. Allocate outside the cache lock.
+                    let source = stored.bytes();
+                    let admit = ram.lock().unwrap_or_else(|e| e.into_inner()).can_insert(self.key, source.len());
+                    if admit {
+                        let bytes = Arc::from(source);
+                        ram.lock().unwrap_or_else(|e| e.into_inner()).insert(self.key, loc, &self.file.path, bytes);
+                    }
+                }
                 HITS.fetch_add(1, Relaxed);
                 HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
                 Some(stored)
@@ -801,7 +828,7 @@ impl Wanted<'_> {
             && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
             && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
         if ok {
-            Ok(Stored { record, start, end: need })
+            Ok(Stored { cached: None, record, start, end: need })
         } else {
             READER.with(|cell| cell.borrow_mut().return_scratch(std::mem::take(&mut record)));
             Err(Unread::Bad)
@@ -866,7 +893,27 @@ impl Wanted<'_> {
 
 /// The store's line of the diagnostics report.
 #[cfg(feature = "diagnostics")]
+fn memory_room() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let cb = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+    let mut info = PERFORMANCE_INFORMATION { cb, ..Default::default() };
+    // SAFETY: the initialized structure is writable for exactly cb bytes.
+    if unsafe { K32GetPerformanceInfo(&mut info, cb) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
+        return None;
+    }
+    let pages = info.CommitLimit.saturating_sub(info.CommitTotal).min(info.PhysicalAvailable);
+    Some((pages as u64).saturating_mul(info.PageSize as u64))
+}
+
 pub(crate) fn report() {
+    if let Some(cache) = STORE.get().and_then(|store| store.ram.as_ref()) {
+        let (hits, hit_bytes, bytes, limit) = {
+            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.refresh(Instant::now(), memory_room);
+            cache.report()
+        };
+        tracing::info!(hits, hit_bytes, resident_bytes = bytes, limit_bytes = limit, "dstorage: decoded RAM cache");
+    }
     let take = |a: &AtomicU64| a.swap(0, Relaxed);
     let state = match STATE.load(Acquire) {
         OFF => "off",

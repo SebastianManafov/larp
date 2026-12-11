@@ -136,6 +136,8 @@
         "look.start.ds_trigger_strength.label": "Intensità trigger DualSense",
         "look.start.ds_triggers.about": "Invia a un DualSense gli effetti dei grilletti del gioco e la vibrazione dei grilletti.",
         "look.start.ds_triggers.label": "Grilletti adattivi DualSense",
+        "look.start.dstorage_ram_cache.about": "Conserva in RAM i dati DirectStorage decodificati e verificati. Il limite si riduce quando la memoria scarseggia. Richiede il riavvio.",
+        "look.start.dstorage_ram_cache.label": "Cache RAM delle risorse decodificate",
         "look.start.fg_backend.about": "Chi presenta e cadenza i frame generati da DLSS: il cadenzatore di larp o NVIDIA Streamline (tempi dei frame più stabili). Streamline richiede le sue DLL (sl.interposer.dll e i suoi plugin) in una cartella streamline accanto a larp.exe o dove indica LARP_STREAMLINE_DIR. Ha effetto al prossimo avvio.",
         "look.start.fg_backend.label": "Cadenza della generazione di frame",
         "look.start.fixed": "Fissato dall'ambiente o dalla riga di comando: non modificabile qui.",

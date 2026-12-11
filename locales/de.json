@@ -139,6 +139,8 @@
         "look.start.ds_trigger_strength.label": "DualSense-Triggerstärke",
         "look.start.ds_triggers.about": "Sendet die Trigger-Effekte und -Vibration des Spiels an einen DualSense.",
         "look.start.ds_triggers.label": "Adaptive Trigger des DualSense",
+        "look.start.dstorage_ram_cache.about": "Behält geprüfte, dekodierte DirectStorage-Daten im RAM. Bei Speicherdruck sinkt das Limit. Gilt nach dem Neustart.",
+        "look.start.dstorage_ram_cache.label": "RAM-Cache für dekodierte Assets",
         "look.start.fg_backend.about": "Wer die von DLSS erzeugten Bilder ausgibt und taktet: larps eigener Taktgeber oder NVIDIA Streamline (gleichmäßigere Bildzeiten). Streamline braucht seine DLLs (sl.interposer.dll und seine Plugins) in einem Ordner streamline neben larp.exe oder dort, wohin LARP_STREAMLINE_DIR zeigt. Gilt ab dem nächsten Start.",
         "look.start.fg_backend.label": "Takt der Bildgenerierung",
         "look.start.fixed": "Durch Umgebung oder Befehlszeile festgelegt: hier nicht geändert.",

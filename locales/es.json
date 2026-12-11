@@ -137,6 +137,8 @@
         "look.start.ds_trigger_strength.label": "Intensidad de gatillos DualSense",
         "look.start.ds_triggers.about": "Envía al DualSense los efectos y la vibración de gatillos del juego.",
         "look.start.ds_triggers.label": "Gatillos adaptativos del DualSense",
+        "look.start.dstorage_ram_cache.about": "Conserva en RAM los datos decodificados y verificados de DirectStorage. El límite baja si falta memoria. Requiere reiniciar.",
+        "look.start.dstorage_ram_cache.label": "Caché RAM de recursos decodificados",
         "look.start.fg_backend.about": "Quién presenta y reparte los fotogramas generados por DLSS: el reparto propio de larp o NVIDIA Streamline (tiempos de fotograma más estables). Streamline necesita sus DLL (sl.interposer.dll y sus complementos) en una carpeta streamline junto a larp.exe o donde diga LARP_STREAMLINE_DIR. Se aplica en el próximo inicio.",
         "look.start.fg_backend.label": "Reparto de la generación de fotogramas",
         "look.start.fixed": "Fijado por el entorno o la línea de órdenes: aquí no se cambia.",

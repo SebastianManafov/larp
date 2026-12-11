@@ -136,6 +136,8 @@
         "look.start.ds_trigger_strength.label": "DualSense trigger intensity",
         "look.start.ds_triggers.about": "Sends the game’s trigger effects and trigger rumble to a DualSense.",
         "look.start.ds_triggers.label": "DualSense adaptive triggers",
+        "look.start.dstorage_ram_cache.about": "Retains validated decoded DirectStorage data in RAM. Memory pressure reduces the limit. Applies on restart.",
+        "look.start.dstorage_ram_cache.label": "Decoded asset RAM cache",
         "look.start.fg_backend.about": "Who presents and paces DLSS's generated frames: larp's own pacer, or NVIDIA Streamline (steadier frame times). Streamline needs its DLLs (sl.interposer.dll and its plugins) in a streamline folder beside larp.exe or where LARP_STREAMLINE_DIR says. Takes effect at the next start.",
         "look.start.fg_backend.label": "Frame generation pacing",
         "look.start.fixed": "Fixed by the environment or the command line: not changed here.",

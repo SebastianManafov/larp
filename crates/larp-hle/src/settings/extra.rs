@@ -179,6 +179,12 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("--stream-budget"),
     },
     Start {
+        key: "dstorage_ram_cache",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("256", "256 MB"), ("1024", "1 GB"), ("2048", "2 GB"), ("8192", "8 GB")],
+        first: Some("LARP_DSTORAGE_RAM_CACHE_MB"),
+    },
+    Start {
         key: "card_budget",
         store: Store::Menu,
         values: &[("", "menu.value.default"), ("4096", "4096 MB"), ("6144", "6144 MB"), ("8192", "8192 MB"), ("10240", "10240 MB"), ("12288", "12288 MB")],

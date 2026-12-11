@@ -133,6 +133,8 @@
     "look.start.ds_trigger_strength.label": "Сила курков DualSense",
     "look.start.ds_triggers.about": "Передаёт эффекты и вибрацию курков игры на геймпад DualSense.",
     "look.start.ds_triggers.label": "Адаптивные курки DualSense",
+    "look.start.dstorage_ram_cache.about": "Хранит в ОЗУ проверенные декодированные данные DirectStorage. При нехватке памяти лимит снижается. Требуется перезапуск.",
+    "look.start.dstorage_ram_cache.label": "Кэш декодированных ресурсов в ОЗУ",
     "look.start.fg_backend.about": "Кто выводит и синхронизирует кадры DLSS FG: собственный пейсер larp или NVIDIA Streamline (ровнее фреймтаймы). Для Streamline нужны его DLL (sl.interposer.dll и плагины) в папке streamline рядом с larp.exe или по пути LARP_STREAMLINE_DIR. Применяется при следующем запуске.",
     "look.start.fg_backend.label": "Бэкенд генерации кадров",
     "look.start.fixed": "Задано переменной среды или командной строкой: здесь не меняется.",

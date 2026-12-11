@@ -639,8 +639,8 @@ impl Scheduler {
 
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
 /// across runs ([`store`]).
-pub fn use_cache(dir: std::path::PathBuf) {
-    store::open(dir);
+pub fn use_cache(dir: std::path::PathBuf, ram_mib: Option<&str>) {
+    store::open(dir, ram_mib);
 }
 
 /// Requests waiting for a worker and running, over every queue.

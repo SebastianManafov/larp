@@ -48,7 +48,8 @@ pub fn run(
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
-    larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
+    let ram_cache_mib = larp_hle::settings::menu_value(&settings, "dstorage_ram_cache");
+    larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?, ram_cache_mib.as_deref());
     // Keep an owner in this scope until the watchdog guard has joined its worker.
     let image = Arc::new(larp_loader::load(&prepared, &images)?);
     // The title's watchdog is fed while a draw or dispatch waits for its
