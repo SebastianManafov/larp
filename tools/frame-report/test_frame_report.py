@@ -29,6 +29,19 @@ class FrameTests(unittest.TestCase):
         self.assertIsNone(result["bvh"])
         self.assertEqual(result["dropped"], 0)
 
+    def test_invalid_gpu_readbacks_exclude_gpu_metrics_only(self):
+        lines = [
+            "2026-01-01T00:00:00Z times between presents over 10 frames: median 33, 95th percentile 40, longest 50",
+            "30 fps, 33 ms/frame, dropped per frame: 0",
+            "card's time by what ran, per frame over 10 frames: graphics queue 23 ms, 2 invalid timestamp readbacks",
+        ]
+        [row] = frame_report.windows(lines)
+        self.assertEqual(row["frames"], 10)
+        self.assertNotIn("gpu", row)
+        lines[-1] = lines[-1].replace("2 invalid", "0 invalid")
+        [row] = frame_report.windows(lines)
+        self.assertEqual(row["gpu"], 23)
+
     def test_color_missing_and_mismatched_windows(self):
         header = "times between presents over 3 frames: median 22, 95th percentile 23, longest 24"
         lines = [

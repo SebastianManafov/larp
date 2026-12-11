@@ -105,7 +105,9 @@ def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0):
         elif row and "card's time by what ran" in line:
             count = number(line, r"per frame over (\d+) frames")
             if count == row["frames"]:
-                row.update({k: number(line, p) for k, p in CARD.items()})
+                bad = number(line, r"(\d+) invalid timestamp readbacks")
+                if bad is None or bad == 0:
+                    row.update({k: number(line, p) for k, p in CARD.items()})
         elif row and "card memory, the system's count:" in line:
             row.update({k: number(line, p) for k, p in MEMORY.items()})
     if row and row.get("ms"):

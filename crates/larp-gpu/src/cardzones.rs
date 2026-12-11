@@ -1087,7 +1087,7 @@ pub(crate) fn report() {
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
     tracing::info!(
         "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
-         queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
+         queue {:.2} ms in {} kinds, {:.1} marks not taken (list full), {} invalid timestamp readbacks; the heaviest as ms a frame (stretches a \
          frame, the longest stretch in ms): {}; the draws of all pipelines by their last stage's program (the pixel \
          program where there is one), the heaviest thirty of {} as ms a frame: {}",
         queues[0].0,
@@ -1095,14 +1095,11 @@ pub(crate) fn report() {
         queues[1].0,
         queues[1].1,
         FULL.swap(0, Ordering::Relaxed) as f64 / frames,
+        INVALID_READBACKS.swap(0, Ordering::Relaxed),
         heaviest.join("; "),
         last_stage.len(),
         draws.join("; ")
     );
-    let invalid = INVALID_READBACKS.swap(0, Ordering::Relaxed);
-    if invalid != 0 {
-        tracing::warn!(invalid_readbacks = invalid, "card timing: discarded invalid timestamp readbacks; window is incomplete");
-    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
