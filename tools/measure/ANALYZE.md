@@ -109,3 +109,8 @@ Limit paired deltas to valid pairs, review dropped presents and compare
 image quality separately. Exit codes: 0 complete pairs, 1 observed crash
 or unexpected nonzero app exit, 2 incomplete evidence. Re-run the portable
 comparison with `python tools/measure/compare_ab.py <output-directory>`.
+
+
+### GPU active time
+
+When PresentMon supplies the v1 msGPUActive field, the A/B comparison reports coverage and GPU-active P50/P95/P99 for the dominant swap chain in the shared QPC window. A missing or invalid sample suppresses those percentiles for that arm. GPU active time is an ETW attribution estimate, separate from summed card-zone timings and board power. NVIDIA-SMI core temperature is not hotspot telemetry. Keep a separate timestamped hotspot log from a verified sensor source when thermals are part of the comparison.

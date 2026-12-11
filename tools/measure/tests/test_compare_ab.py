@@ -46,6 +46,22 @@ class BenchmarkComparison(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not cover"):
             frames(capture(), 42, 1000, 8000, 1000)
 
+    def test_gpu_active_requires_complete_dominant_chain_coverage(self):
+        def with_gpu(incomplete):
+            rows = list(csv.reader(io.StringIO(capture())))
+            rows[0].append("msGPUActive")
+            for row in rows[1:]:
+                row.append("NA" if row[0] != "42" or (incomplete and row[2] == "1200") else "24")
+            out = io.StringIO()
+            csv.writer(out).writerows(rows)
+            return frames(out.getvalue(), 42, 1000, 4000, 1000)
+
+        self.assertEqual(with_gpu(False)["gpu_active_p95_ms"], 24)
+        self.assertEqual(with_gpu(False)["gpu_active_coverage"], 1)
+        self.assertEqual(with_gpu(True)["gpu_active_coverage"], 29 / 30)
+        self.assertIsNone(with_gpu(True)["gpu_active_p95_ms"])
+        self.assertIsNone(frames(capture(), 42, 1000, 4000, 1000)["gpu_active_p95_ms"])
+
     def test_energy_is_clipped_and_never_extrapolates(self):
         samples = [sample(stamp) for stamp in (0, 2000, 4000)]
         result = telemetry(samples, 1000, 3500, 1000, 25)
@@ -80,7 +96,7 @@ class BenchmarkComparison(unittest.TestCase):
             self.assertEqual(report["metrics"]["rendered_fps"]["paired_delta_median"], 0)
             output = root / "comparison.md"
             write_markdown(output, report)
-            self.assertIn("Pair 2 experimental **failed**", output.read_text())
+            self.assertIn("Pair 2 experimental **failed**", output.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

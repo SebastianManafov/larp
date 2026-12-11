@@ -55,6 +55,7 @@ def frames(text, pid, start, end, frequency):
         raise ValueError("multiple active swap chains with no clear dominant chain")
     chain = candidates[0][0]
     rendered = []
+    gpu_active = {}
     displayed = []
     display_status_unknown = False
     for stamp, row in rows:
@@ -63,6 +64,11 @@ def frames(text, pid, start, end, frequency):
         in_window = start <= stamp < end
         if in_window:
             rendered.append(stamp)
+            busy = _finite_float(row.get("msGPUActive"))
+            if busy is not None and busy >= 0:
+                gpu_active[stamp] = busy
+            else:
+                gpu_active.setdefault(stamp, None)
         if row["Dropped"] not in ("0", "1") and in_window:
             display_status_unknown = True
         if row["Dropped"] == "0":
@@ -78,7 +84,15 @@ def frames(text, pid, start, end, frequency):
     if len(rendered) < 2 or rendered[0] - start > frequency or end - rendered[-1] > frequency:
         raise ValueError("PresentMon does not cover the measurement window")
     seconds = (end - start) / frequency
+    busy = sorted(value for value in gpu_active.values() if value is not None)
+    # A partial series can hide expensive frames. Report coverage, but
+    # compare percentiles only when every rendered present has a sample.
+    complete_busy = busy if len(busy) == len(rendered) else None
     return {
+        "gpu_active_coverage": len(busy) / len(rendered),
+        "gpu_active_p50_ms": _percentile(complete_busy, 50) if complete_busy else None,
+        "gpu_active_p95_ms": _percentile(complete_busy, 95) if complete_busy else None,
+        "gpu_active_p99_ms": _percentile(complete_busy, 99) if complete_busy else None,
         "rendered_frames": len(rendered),
         "displayed_frames": None if display_status_unknown else len(displayed),
         "rendered_fps": len(rendered) / seconds,
