@@ -191,3 +191,69 @@ Coarse timing and full `LARP_CARD_TIMES=1` are optional diagnostic modes. Keep `
 The existing DLSS scale request is consumed at the title's frame reset. That path rebuilds render-size resources and recreates the upscaler context, and DLSS features are created for specific render and output dimensions. Automatic scaling and graphics-quality changes remain pending a native transition capture and validated native-frame timing. Ampere changes that need new profiling evidence, render-queue depth changes, VRS, async compute scheduling, residency retuning and new F10 controls are pending. Keep the 2560×1440 output, frame generation off and the existing 30 FPS cap for initial native captures once cooling is resolved.
 
 Portable validation passed 322 Rust tests with 10 ignored, 3 extracted timing tests, 11 frame-report tests and 81 measurement tests. The native Windows target check stopped in `blake3` because `ml64.exe` is unavailable in the Linux workspace. No game launch, GPU stress test or power measurement was performed.
+
+## Windows Alder Lake and Ampere implementation pass
+
+The recovered cloud tip was `d7005d6735630d150aec0b7ce332463c824d40fb`. It
+already includes the latest official Windows NVIDIA release, `v1.3.1-rc.4`
+(`68ab8ca4225e43c7211ad1c96bd2a43694b760ef`), through merge `96635a0`.
+The fork's documentation and main branches were also inspected. The local
+RC3 installation and its separate source checkout were kept intact.
+Development main at `e2123dc75c32af4c8ecf2e87f56f3d5c790072e0` gave 21
+conflicted paths in a trial merge, including DSFG/Streamline, scheduling,
+manifest identity and shader lowering. The release-integrated fork remains
+the baseline. The BCPack backport brought its prerequisite validation
+changes rather than resolving conflicted decoder hunks by eye.
+
+| Commit | Change and correctness argument | Expected effect |
+| --- | --- | --- |
+| `7721e31` | `crates/larp-formats/src/bcpack.rs` and its SIMD modules use the upstream #4764 decoder snapshot. Runtime AVX2/BMI2 selection retains the scalar fallback. The output comparison and parser tests exercise the decoder, and decoder source identity scopes the existing decoded store. | Lower CPU decode work on cache misses. No direct GPU workload reduction. |
+| `7a3f2cf` | `crates/larp-shader/src/emit/bitcode/opt.rs::Module::simplify` evaluates an AND of disjoint nested constant masks to zero. A live use of the inner expression remains intact. Nonzero intersections retain the explicit wave-lane restriction. Shader source hashing invalidates incompatible translations. | Removes two ANDs when the inner mask is dead, or one when shared. Generated machine code, register pressure and GPU time remain unmeasured. |
+| `de06a1e` | `crates/larp-gpu/src/host.rs::Host::copy_send_by` borrows directly from owned or borrowed upload sources. The same indexed planner builds the runs, with the same resources, offsets, barriers, signal and completion ordering. | Removes a temporary descriptor vector per nonempty owned upload batch. GPU copy volume is unchanged. |
+| `6097206` | `dstorage/store.rs::Wanted::get_from` serves an opt-in RAM hit only for the current on-disk index location and exact archive path, using bytes that already passed the disk path's CRC. `dstorage/store/ram.rs::Cache` evicts in FIFO order and sees physical and commit headroom. Outstanding readers own their bytes. F10 Memory configures a restart-time budget, Off by default. | Avoids repeated disk-cache reads and CRC on validated RAM hits. Uploads and destination visibility still follow the existing path. |
+| `4cd62aa` | `tools/measure/compare_ab.py::frames` reports dominant-chain ETW GPU-active coverage and P50/P95/P99 when every rendered present has a valid sample. The analyzer suppresses incomplete distributions. | Separates measured active-time evidence from frame intervals and asynchronous zone sums. Capture and runtime scheduling are unchanged. |
+
+Offline validation ran 260 portable Rust tests and two isolated RAM-cache
+tests, plus 82 measurement tests (one skipped) and 11 frame-report tests.
+The Windows SDK compiled both default and packed-header variants of
+`b96880482a17f632.compute.hlsl`. Neither HLSL variant was dispatched.
+Windows Application Control stopped local Cargo-generated build scripts
+with error 4551. A direct Node guardrail run lacked its Ruby prerequisite.
+The branch workflow is the native build and test path. No game, GPU stress
+test or settings change was performed.
+
+### Remaining implementation gates
+
+- **Rendering and Ampere.** Capture dominant passes with coarse
+  `LARP_CARD_TIMES` and confirm queue overlap with ETW before pursuing
+  register-pressure, texture-access, scheduling or occupancy changes.
+  Full mask fusion was narrowed after the existing explicit wave-mask
+  shape regression failed. Preserve AMD wave64 as well as Ampere wave32.
+- **Ray tracing.** In `rt.rs::built` and `record_jobs`, count full builds,
+  updates, rehydration, input copies and invalidation events. Reuse an
+  acceleration structure only with authoritative geometry/instance write
+  tracking, identical flags and fence-safe lifetimes. Address equality
+  cannot establish unchanged geometry. Skip CPU culling or offload that
+  adds readback synchronization until traces identify a cheaper data flow.
+- **Alder Lake and NVMe.** Use the existing separate worker limits and
+  efficient CPU-set policies first. Confirm p-core ready time, queue
+  contention, decompression latency, cold load time and deadline misses.
+  Keep speculative prefetch off until request reuse and I/O timelines
+  justify it. Sweep RAM cache Off, 256 MiB and 1 GiB before allocating 8 GiB.
+- **VRAM, descriptors and copies.** Measure heap growth, WDDM headroom, mip
+  reuse and actual copy bytes before touching `cardmem::may_grow`, descriptor
+  retention or GPU upload placement. Retain the native D3D12MA fallback,
+  GPU completion checks and PSO identity. Avoid opening barriers merely
+  because adjacent passes look similar.
+- **Pacing, DLSS and adaptive rendering.** Start with native 30 FPS, FG Off,
+  and fixed Series S/1080p and Series X/1440p configurations. Compare
+  rendered and displayed timing independently. `dlss.rs::ask_scale` feeds
+  a title reset which recreates size-dependent resources. The coarse sums
+  are partial and overlap across queues. A live controller, VRS, queue
+  changes, temporal pass reuse and additional F10 controls require valid
+  per-frame evidence, history/resize checks and visual comparisons.
+- **Thermals.** The previous RC3 capture did not characterize this branch.
+  Keep the GPU cooling gate. Capture verified hotspot temperature
+  separately from NVIDIA-SMI core temperature and compare joules per real
+  frame. Treat 25 ms GPU time as an aspiration and 33.33 ms as the native
+  frame deadline. Report no power or FPS gain without a controlled capture.
